@@ -2,7 +2,7 @@
 /*
 模拟Linux内核收到一份TCP报文的处理函数
 */
-void onTCPPocket(char* pkt){
+void onTCPPocket(char* pkt, int len){
     // 当我们收到TCP包时 包中 源IP 源端口 是发送方的 也就是我们眼里的 远程(remote) IP和端口
     uint16_t remote_port = get_src(pkt);
     uint16_t local_port = get_dst(pkt);
@@ -12,11 +12,21 @@ void onTCPPocket(char* pkt){
     gethostname(hostname, 8);
     uint32_t remote_ip, local_ip;
     if(strcmp(hostname,"server")==0){ // 自己是服务端 远端就是客户端
-        local_ip = inet_network("172.17.0.3");
-        remote_ip = inet_network("172.17.0.2");
+        local_ip = inet_network(SERVER_IP);
+        remote_ip = inet_network(CLIENT_IP);
     }else if(strcmp(hostname,"client")==0){ // 自己是客户端 远端就是服务端 
-        local_ip = inet_network("172.17.0.2");
-        remote_ip = inet_network("172.17.0.3");
+        local_ip = inet_network(CLIENT_IP);
+        remote_ip = inet_network(SERVER_IP);
+    }else{
+        // 平台环境hostname不同，根据端口判断
+        // 如果目标端口是1234，说明包发给服务端
+        if (local_port == 1234) {
+            local_ip = inet_network(SERVER_IP);
+            remote_ip = inet_network(CLIENT_IP);
+        } else {
+            local_ip = inet_network(CLIENT_IP);
+            remote_ip = inet_network(SERVER_IP);
+        }
     }
 
     int hashval;
@@ -25,14 +35,14 @@ void onTCPPocket(char* pkt){
 
     // 首先查找已经建立连接的socket哈希表
     if (established_socks[hashval]!=NULL){
-        tju_handle_packet(established_socks[hashval], pkt);
+        tju_handle_packet(established_socks[hashval], pkt, len);
         return;
     }
 
     // 没有的话再查找监听中的socket哈希表
     hashval = cal_hash(local_ip, local_port, 0, 0); //监听的socket只有本地监听ip和端口 没有远端
     if (listen_socks[hashval]!=NULL){
-        tju_handle_packet(listen_socks[hashval], pkt);
+        tju_handle_packet(listen_socks[hashval], pkt, len);
         return;
     }
 
@@ -40,8 +50,6 @@ void onTCPPocket(char* pkt){
     printf("找不到能够处理该TCP数据包的socket, 丢弃该数据包\n");
     return;
 }
-
-
 
 /*
 以用户填写的TCP报文为参数
@@ -63,14 +71,33 @@ void sendToLayer3(char* packet_buf, int packet_len){
     conn.sin_port        = htons(20218);
     int rst;
     if(strcmp(hostname,"server")==0){
-        conn.sin_addr.s_addr = inet_addr("172.17.0.2");
+        conn.sin_addr.s_addr = inet_addr(CLIENT_IP);
         rst = sendto(BACKEND_UDPSOCKET_ID, packet_buf, packet_len, 0, (struct sockaddr*)&conn, sizeof(conn));
     }else if(strcmp(hostname,"client")==0){       
-        conn.sin_addr.s_addr = inet_addr("172.17.0.3");
+        conn.sin_addr.s_addr = inet_addr(SERVER_IP);
         rst = sendto(BACKEND_UDPSOCKET_ID, packet_buf, packet_len, 0, (struct sockaddr*)&conn, sizeof(conn));
     }else{
-        printf("请不要改动hostname...\n");
-        exit(-1);
+        // 平台环境可能hostname不同，尝试根据端口判断
+        // 如果本地监听1234端口，说明是服务端，发往客户端
+        // 否则是客户端，发往服务端
+        static int is_determined = 0;
+        static int is_server = 0;
+        
+        if (!is_determined) {
+            // 简单判断：看是否有监听socket在1234端口
+            int hashval = cal_hash(inet_network(SERVER_IP), 1234, 0, 0);
+            if (listen_socks[hashval] != NULL) {
+                is_server = 1;
+            }
+            is_determined = 1;
+        }
+        
+        if (is_server) {
+            conn.sin_addr.s_addr = inet_addr(CLIENT_IP);
+        } else {
+            conn.sin_addr.s_addr = inet_addr(SERVER_IP);
+        }
+        rst = sendto(BACKEND_UDPSOCKET_ID, packet_buf, packet_len, 0, (struct sockaddr*)&conn, sizeof(conn));
     }
 }
 
@@ -104,7 +131,7 @@ void* receive_thread(void* arg){
                 buf_size = buf_size + n;
             }
             // 通知内核收到一个完整的TCP报文
-            onTCPPocket(pkt);
+            onTCPPocket(pkt, buf_size);
             free(pkt);
         }
     }
