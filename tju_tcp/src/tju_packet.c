@@ -44,31 +44,13 @@ char* create_packet_buf(uint16_t src, uint16_t dst, uint32_t seq, uint32_t ack,
     tju_packet_t* temp;
     char* final;  
 
-    // 先按 hlen+len 生成报文，再扩展2字节并更新header中的plen
-    uint16_t base_plen = hlen + (len > 0 ? len : 0);
-    temp = create_packet(src, dst, seq, ack, hlen, base_plen, flags, adv_window, 
+    temp = create_packet(src, dst, seq, ack, hlen, plen, flags, adv_window, 
         ext, data, len);
 
-    final = packet_to_buf(temp); // 长度为 base_plen
+    final = packet_to_buf(temp);
 
-    // 仅对含数据的包追加2B校验；控制包保持plen=hlen
-    if (len > 0) {
-        uint16_t real_plen = base_plen + 2;
-        char* with_ck = (char*)malloc(real_plen);
-        memcpy(with_ck, final, base_plen);
-        uint16_t nplen = htons(real_plen);
-        memcpy(with_ck + 14, &nplen, sizeof(uint16_t));
-        uint16_t cksum = tju_checksum(with_ck, real_plen - 2);
-        uint16_t nck = htons(cksum);
-        memcpy(with_ck + (real_plen - 2), &nck, sizeof(uint16_t));
-        free(final);
-        free_packet(temp);
-        return with_ck;
-    } else {
-        // 无数据：不追加校验和，直接返回20字节包
-        free_packet(temp);
-        return final;
-    }
+    free_packet(temp);
+    return final;
 }
 
 /*
@@ -215,36 +197,4 @@ char* packet_to_buf(tju_packet_t* p){
         
 
     return msg;
-}
-
-// Internet checksum (ones' complement sum over big-endian 16-bit words)
-uint16_t tju_checksum(const char* buf, size_t len){
-    uint32_t sum = 0;
-    size_t i = 0;
-    while (i + 1 < len) {
-        uint16_t word = ((uint16_t)(uint8_t)buf[i] << 8) | (uint16_t)(uint8_t)buf[i+1];
-        sum += word;
-        if (sum & 0x10000) sum = (sum & 0xFFFF) + 1;
-        i += 2;
-    }
-    if (i < len) { // odd tail: high byte
-        uint16_t word = ((uint16_t)(uint8_t)buf[i]) << 8;
-        sum += word;
-        if (sum & 0x10000) sum = (sum & 0xFFFF) + 1;
-    }
-    return (uint16_t)~(sum & 0xFFFF);
-}
-
-int tju_verify_checksum(const char* pkt, uint16_t plen){
-    uint16_t hlen = get_hlen((char*)pkt);
-    if (plen == hlen) {
-        // 无数据控制包：不校验，直接通过
-        return 1;
-    }
-    if (plen < hlen + 2) return 0; // 有数据则至少需要2字节校验
-    uint16_t stored_ck;
-    memcpy(&stored_ck, pkt + (plen - 2), sizeof(uint16_t));
-    stored_ck = ntohs(stored_ck);
-    uint16_t calc = tju_checksum(pkt, plen - 2);
-    return calc == stored_ck;
 }
