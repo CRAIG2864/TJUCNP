@@ -1,0 +1,6 @@
+# Vagrant files
+ubuntu_netproj.box
+.vagrant/
+
+# Archive files
+计算机网络实践代码_3022206093_李智铭.zip
