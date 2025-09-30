@@ -59,7 +59,7 @@
 // 拥塞控制常量 (标准RFC实现)
 #define INITIAL_CWND_MSS 10         // 初始拥塞窗口：10个MSS (RFC 6928标准)
 #define INITIAL_SSTHRESH_MSS 65535  // 初始慢启动阈值：无限大 (RFC 5681标准)
-#define MAX_CWND_MSS 256            // 最大拥塞窗口：256个MSS (中等合理上限)
+#define MAX_CWND_MSS 1024           // 最大拥塞窗口：1024个MSS (中等合理上限)
 #define DUPLICATE_ACK_THRESHOLD 3   // 快速重传阈值：3个重复ACK
 
 // 标准TCP常量
@@ -75,7 +75,7 @@
 #define TCP_RECV_BUF_SIZE (5000*MAX_DLEN)    // 接收缓冲区：5000 MSS (约6.875MB)
 
 // TCP 窗口大小 (流控制协议) - 中等设置
-#define TCP_RECV_WINDOW_SIZE (256*1024)      // 接收窗口：256KB (中等窗口大小)
+#define TCP_RECV_WINDOW_SIZE (1280*1024)      // 接收窗口：1280KB
 #define TCP_RECV_WINDOW_MSS (TCP_RECV_WINDOW_SIZE/MAX_DLEN)  // 转换为MSS单位 (~186 MSS)
 
 // 前向声明 - 解决循环依赖问题
@@ -124,6 +124,7 @@ typedef struct {
 // 前向声明
 typedef struct tju_tcp tju_tcp_t;
 typedef struct retransmission_timer retransmission_timer_t;
+
 // 前向声明 发送/乱序节点（在tju_tcp.c中定义）
 typedef struct send_seg send_seg_t;
 typedef struct ofo_node ofo_node_t;

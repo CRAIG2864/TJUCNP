@@ -11,6 +11,33 @@
 tju_tcp_t* listen_socks[MAX_SOCK];
 tju_tcp_t* established_socks[MAX_SOCK];
 
+// 全局互斥锁：保护 listen_socks / established_socks 的并发访问
+extern pthread_mutex_t g_socks_lock;
+
+// ========== Trace 调试接口 ==========
+// 线程安全trace：在client/listen时初始化对应trace文件
+// 使用追加写入，每次事件flush，便于实时观察
+void trace_open_client();
+void trace_open_server();
+void trace_log(const char* fmt, ...);
+
+// 新的绘图兼容trace系统
+void trace_event_send(uint32_t seq, uint32_t ack, uint32_t flag, int length);
+void trace_event_recv(uint32_t seq, uint32_t ack, uint32_t flag, int length);
+void trace_event_cwnd(int type, int size);
+void trace_event_rwnd(int size);
+void trace_event_swnd(int size);
+void trace_event_rtts(double sample_rtt, double estimated_rtt, double deviation_rtt, double timeout_interval);
+void trace_event_delv(uint32_t seq, int size);
+
+// 辅助函数
+uint64_t get_trace_timestamp_us(void);
+
+// 配置trace事件间隔（单位：微秒）
+void trace_set_intervals(uint64_t data_interval_us, uint64_t window_interval_us, uint64_t send_interval_us);
+// 设置仅记录RTT系列（前缀为 "RTT_"）的日志；1=仅RTT，0=全部
+void trace_set_rtt_only(int on);
+
 /*
 模拟Linux内核收到一份TCP报文的处理函数
 */

@@ -351,28 +351,8 @@ static void congestion_control_congestion_avoidance(tju_tcp_t* sock, uint32_t ac
 // 前置声明：在持有 sock->retransmission.lock 的前提下按序号查找定时器
 static retransmission_timer_t* find_timer_by_seq_locked(tju_tcp_t* sock, uint32_t seq);
 
-// 快速重传触发：RFC793标准实现，包含窗口管理和数据重传
-static void congestion_control_fast_retransmit(tju_tcp_t* sock) {
-    // 第一步：拥塞控制窗口管理
-    pthread_mutex_lock(&sock->congestion_control.cc_lock);
-    
-    // 设置恢复序列号
-    sock->congestion_control.recover_seq = get_send_seq(sock);
-    
-    // 标准RFC 5681快速恢复：ssthresh = max(cwnd/2, 2*MSS)
-    sock->congestion_control.ssthresh = sock->congestion_control.cwnd / 2;
-    if (sock->congestion_control.ssthresh < 2 * MAX_DLEN) {
-        sock->congestion_control.ssthresh = 2 * MAX_DLEN;
-    }
-    
-    // 进入快速恢复，cwnd = ssthresh + 3*MSS
-    sock->congestion_control.cwnd = sock->congestion_control.ssthresh + 3 * MAX_DLEN;
-    sock->congestion_control.state = FAST_RECOVERY;
-    
-    trace_event_cwnd(2, sock->congestion_control.cwnd); // type=2: fast_retransmit (字节单位)
-    pthread_mutex_unlock(&sock->congestion_control.cc_lock);
-    
-    // 第二步：执行数据重传（RFC793 Sec 3.7快速重传机制）
+// 新增：重构的重传辅助函数
+static void retransmit_head_segment(tju_tcp_t* sock) {
     if (!sock->snd_head) return;  // 没有待重传的数据
     
     char* packet_copy = NULL;
@@ -428,10 +408,38 @@ static void congestion_control_fast_retransmit(tju_tcp_t* sock) {
     }
 }
 
+// 快速重传触发：RFC793标准实现，包含窗口管理和数据重传
+static void congestion_control_fast_retransmit(tju_tcp_t* sock) {
+    // 第一步：拥塞控制窗口管理
+    pthread_mutex_lock(&sock->congestion_control.cc_lock);
+    
+    // 设置恢复序列号
+    sock->congestion_control.recover_seq = get_send_seq(sock);
+    
+    // NewReno: ssthresh = max(FlightSize/2, 2*MSS)
+    {
+        uint32_t flight = sock->bytes_in_flight;
+        uint32_t new_ssthresh = flight / 2;
+        if (new_ssthresh < 2 * MAX_DLEN) new_ssthresh = 2 * MAX_DLEN;
+        sock->congestion_control.ssthresh = new_ssthresh;
+    }
+    
+    // 进入快速恢复，cwnd = ssthresh + 3*MSS
+    sock->congestion_control.cwnd = sock->congestion_control.ssthresh + 3 * MAX_DLEN;
+    sock->congestion_control.state = FAST_RECOVERY;
+    
+    trace_event_cwnd(2, sock->congestion_control.cwnd); // type=2: fast_retransmit (字节单位)
+    pthread_mutex_unlock(&sock->congestion_control.cc_lock);
+    
+    // 第二步：执行数据重传
+    retransmit_head_segment(sock);
+}
+
 // 快速恢复阶段
 static void congestion_control_fast_recovery(tju_tcp_t* sock, uint32_t ack_num) {
     pthread_mutex_lock(&sock->congestion_control.cc_lock);
     
+    // NewReno: 仅在收到确认所有数据的完整ACK时退出快速恢复
     if (ack_num >= sock->congestion_control.recover_seq) {
         // 恢复完成，退出快速恢复
         sock->congestion_control.cwnd = sock->congestion_control.ssthresh;
@@ -439,10 +447,6 @@ static void congestion_control_fast_recovery(tju_tcp_t* sock, uint32_t ack_num) 
         sock->congestion_control.duplicate_acks = 0;
         sock->congestion_control.cwnd_credit = 0.0; // 重置信用
         trace_event_cwnd(1, sock->congestion_control.cwnd); // 转入拥塞避免 (字节单位)
-    } else {
-        // 继续快速恢复，每个重复ACK增加1个MSS
-        sock->congestion_control.cwnd += MAX_DLEN;
-        trace_event_cwnd(2, sock->congestion_control.cwnd); // 快速恢复窗口膨胀 (字节单位)
     }
     
     pthread_mutex_unlock(&sock->congestion_control.cc_lock);
@@ -485,8 +489,34 @@ static void handle_ack_congestion_control(tju_tcp_t* sock, uint32_t ack_num, uin
             congestion_control_congestion_avoidance(sock, acked_bytes);
             break;
         case FAST_RECOVERY:
-            //trace_log("CWND_SWITCH_FAST_RECOVERY: calling fast_recovery");
-            congestion_control_fast_recovery(sock, ack_num);
+            // NewReno 逻辑
+            if (ack_num >= sock->congestion_control.recover_seq) {
+                // 完整ACK，退出快速恢复
+                congestion_control_fast_recovery(sock, ack_num);
+            } else {
+                // 部分ACK：保持在快速恢复，先对cwnd执行deflate再+MSS以维持流水
+                pthread_mutex_lock(&sock->congestion_control.cc_lock);
+                uint32_t cwnd_now = sock->congestion_control.cwnd;
+                uint32_t ssthresh_now = sock->congestion_control.ssthresh;
+                // deflate by acked_bytes
+                if (acked_bytes >= cwnd_now) {
+                    cwnd_now = 2 * MAX_DLEN; // 最低保护
+                } else {
+                    cwnd_now -= acked_bytes;
+                    if (cwnd_now < 2 * MAX_DLEN) cwnd_now = 2 * MAX_DLEN;
+                }
+                // +MSS 保持流水
+                cwnd_now += MAX_DLEN;
+                // clamp 到 ssthresh + 3*MSS（NewReno典型上界）
+                uint32_t fr_cap = ssthresh_now + 3 * MAX_DLEN;
+                if (cwnd_now > fr_cap) cwnd_now = fr_cap;
+                sock->congestion_control.cwnd = cwnd_now;
+                sock->congestion_control.duplicate_acks = 0;
+                trace_event_cwnd(2, sock->congestion_control.cwnd);
+                pthread_mutex_unlock(&sock->congestion_control.cc_lock);
+                // 立即重传下一未确认的段
+                retransmit_head_segment(sock);
+            }
             break;
         default:
             //trace_log("CWND_SWITCH_UNKNOWN: unknown state=%d", current_state);
@@ -1561,6 +1591,11 @@ static void send_data_from_buffer(tju_tcp_t* sock) {
         memcpy(data_to_send + head_to_end, sock->sending_buf, chunk - head_to_end);
     }
     
+    // 立即更新缓冲区状态，确保原子性
+    sock->send_buf_head = (sock->send_buf_head + chunk) % TCP_SEND_BUF_SIZE;
+    sock->send_buf_data_len -= chunk;
+    pthread_cond_signal(&sock->send_buf_not_full);
+
     pthread_mutex_unlock(&sock->send_buf_lock);
     
     // 【复制原始发送逻辑，只修改数据源】
@@ -1669,13 +1704,6 @@ static void send_data_from_buffer(tju_tcp_t* sock) {
 
     // 释放包缓冲区
     free(msg);
-    
-    // 更新缓冲区指针
-    pthread_mutex_lock(&sock->send_buf_lock);
-    sock->send_buf_head = (sock->send_buf_head + chunk) % TCP_SEND_BUF_SIZE;
-    sock->send_buf_data_len -= chunk;
-    pthread_cond_signal(&sock->send_buf_not_full);
-    pthread_mutex_unlock(&sock->send_buf_lock);
     
     // 继续while循环，尝试发送更多数据包
     }
@@ -1932,6 +1960,10 @@ int tju_handle_packet(tju_tcp_t* sock, char* pkt){
                     pthread_mutex_unlock(&sock->congestion_control.cc_lock);
                     congestion_control_fast_retransmit(sock);
                 } else {
+                    if (sock->congestion_control.state == FAST_RECOVERY) {
+                        sock->congestion_control.cwnd += MAX_DLEN;
+                        trace_event_cwnd(2, sock->congestion_control.cwnd); // 快速恢复窗口膨胀 (字节单位)
+                    }
                     pthread_mutex_unlock(&sock->congestion_control.cc_lock);
                 }
                 

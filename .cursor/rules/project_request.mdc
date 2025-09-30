@@ -1,0 +1,75 @@
+---
+description:
+
+TCP接口规范与全局约定 
+为统一标准，方便测试，提供了项目的基础代码，并规定了TJU_TCP需要
+实现的各个接口。同学们需要按照接口的定义和功能描述实现具体的代码。测
+试时将编写代码调用同学们封装的接口，模拟服务端和客户端的行为，进行自
+动测试和验收。 
+3.1 不能修改的函数接口 
+具体来说，同学们需要实现以下8个接口。 
+1) tju_tcp_t * tju_socket () 
+创建TJU_TCP 
+2) int tju_bind (tju_tcp_t *sock, tju_sock_addr bind_addr) 
+绑定监听的地址 
+3) int tju_listen (tju_tcp_t *sock) 
+被动打开 
+4) 
+tju_tcp_t * tju_accept (tju_tcp_t *sock) 
+接受连接 
+5) int tju_connect (tju_tcp_t *sock, tju_sock_addr target_addr) 
+连接到服务端 
+6) int tju_send (tju_tcp_t *sock, const void *buffer, int len) 
+发送数据 
+7) int tju_recv (tju_tcp_t *sock, void *buffer, int len) 
+接收数据 
+8) int tju_close (tju_tcp_t *sock) 
+关闭连接 
+有关接口的功能定义，输入输出和实现提示等更加详细的描述，请参考
+documentation 目录下 tju__tcp_8h.html 
+要求： 
+1) 不能修改以上接口的函数签名（函数名、参数位置、参数数量）。 
+2) 不能另起炉灶编写自己的TCP功能接口（比如不实现规定的tju_send接
+口，而是自己定义另一个用于发送数据的函数）。 
+3) 可以自由添加辅助函数，自由在接口的实现中调用其他函数，只要保证接
+口按需求运行即可。 
+3.2 限制修改的文件 
+同学们可以修改基础代码中除这8个接口之外的所有内容，但为了保证公平，
+杜绝作弊和取巧，方便自动测试，同学们对于以下内容的修改需要联系助教进
+行申请和确认。 
+1) kernel.h 和 kernel.c 中除了 cal_hash 外各个函数和变量的定义和实现。 
+2) tju_packet.h 和 tju_packet.c 中除 TJU_TCP 报文结构定义(tju_packet_t)外的结
+构定义和各个函数。 
+3) global.h 中对于TCP socket 状态定义、最大包长的定义、各处都可能用到的
+简化FLAG定义和数据长度定义。 
+4）.自由以阶段为单位添加.h和.c文件，但需要保证Makefile的正常编译。
+3.3 参数设置 
+为了统一难度和标准，本次实践对同学们实现TJU_TCP的性能，以及
+TJU_TCP 运行的环境进行如下要求和说明。 
+1) TJU_TCP 的最大包长MSS（包括包头和数据）设置为1400字节，防止IP
+层分片。 
+2) 发送缓冲区和接收缓冲区的大小至少为5000个MSS。 
+3) 拥塞窗口的阈值ssthresh初始化为接收窗口的最大值。 
+4) 用于测试TCP功能和性能的文件长度应不小于100MB。 
+4 实践环境说明 
+本章节介绍实践环境，说明其搭建和测试方法。 
+如图2所示，本次实践采用Linux操作系统，设置两个虚拟机模拟服务端
+和客户端，进行双方的通信。 
+图2 实践环境 
+1) 两台虚拟机均为Ubuntu 20.04服务器版本, 没有GUI。 
+2) 宿主机的tju_tcp目录同时挂载在了两台虚拟机中的/vagrant/tju_tcp目
+录下，这意味着在宿主机中对tju_tcp目录的任何改动都会实时同步到
+两台虚拟机中。 
+3) 建议同学们在宿主机中使用IDE进行编码，在虚拟机中进行编译和测试 
+4) 两台虚拟机都开启了ssh密码验证, 并且登录用户名和密码都为
+vagrant，server 虚拟机 ssh 的端口为2200，client 的端口为2222。 
+5) 两台虚拟机在同一个子网中，是互通的。server的IP地址为10.0.0.1，
+client 的 IP 地址为10.0.0.2。 
+6) 网上测试平台使用server的Ip地址为10.0.0.4，client的Ip地址为10.0.0.5。
+7) 两台虚拟机之间网络通讯的默认环境设置为：通信延迟20ms, 最大带宽100Mbps，没有丢包。网络环境可以在实验过程中修改。 
+8) 两台虚拟机之间使用UDP进行数据收发，同学们需要在UDP之上封装
+形成TJU_TCP。
+
+globs:
+alwaysApply: true
+---
