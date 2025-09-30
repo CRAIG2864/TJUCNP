@@ -5,11 +5,10 @@ BUILD_DIR = $(TOP_DIR)/build
 
 CC=gcc
 FLAGS = -pthread -g -ggdb -DDEBUG -I$(INC_DIR)
-OBJS = $(BUILD_DIR)/tju_packet.o \
-	   $(BUILD_DIR)/kernel.o \
-	   $(BUILD_DIR)/tju_tcp.o 
 
-
+# 自动识别src目录下的所有.c文件并生成对应的.o文件列表
+SRC_FILES = $(filter-out $(SRC_DIR)/client.c $(SRC_DIR)/server.c, $(wildcard $(SRC_DIR)/*.c))
+OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRC_FILES)) 
 
 default:all
 

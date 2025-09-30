@@ -1,4 +1,7 @@
 #include "kernel.h"
+#include "tju_tcp_helper.h"
+#include "tju_timer.h"
+
 /*
 模拟Linux内核收到一份TCP报文的处理函数
 */
@@ -6,6 +9,7 @@ void onTCPPocket(char* pkt){
     // 当我们收到TCP包时 包中 源IP 源端口 是发送方的 也就是我们眼里的 远程(remote) IP和端口
     uint16_t remote_port = get_src(pkt);
     uint16_t local_port = get_dst(pkt);
+    uint8_t flags = get_flags(pkt);
     // remote ip 和 local ip 是读IP 数据包得到的 仿真的话这里直接根据hostname判断
 
     char hostname[8];
@@ -32,7 +36,14 @@ void onTCPPocket(char* pkt){
     // 没有的话再查找监听中的socket哈希表
     hashval = cal_hash(local_ip, local_port, 0, 0); //监听的socket只有本地监听ip和端口 没有远端
     if (listen_socks[hashval]!=NULL){
-        tju_handle_packet(listen_socks[hashval], pkt);
+        // 如果是SYN包，在这里处理（创建新连接）
+        if (flags & SYN_FLAG_MASK) {
+            handle_syn_in_listen(listen_socks[hashval], pkt, 
+                                remote_ip, remote_port);
+        } else {
+            // 其他包传给listen_sock处理
+            tju_handle_packet(listen_socks[hashval], pkt);
+        }
         return;
     }
 
@@ -123,6 +134,12 @@ void startSimulation(){
     for(index=0;index<MAX_SOCK;index++){
         listen_socks[index] = NULL;
         established_socks[index] = NULL;
+    }
+    
+    // 初始化定时器系统
+    if (tju_timer_init() < 0) {
+        printf("ERROR: Failed to initialize timer system\n");
+        exit(-1);
     }
 
     // 获取hostname 

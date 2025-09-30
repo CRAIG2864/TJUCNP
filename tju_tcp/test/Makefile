@@ -1,10 +1,9 @@
 BUILD_DIR = ../build
-OBJS = $(BUILD_DIR)/tju_packet.o \
-	   $(BUILD_DIR)/kernel.o \
-	   $(BUILD_DIR)/tju_tcp.o \
-	#    $(BUILD_DIR)/timer.o \
-	#    $(BUILD_DIR)/SKB.o \
-	#    $(BUILD_DIR)/debug.o 
+SRC_DIR = ../src
+
+# 自动识别src目录下的所有.c文件，但排除client.c和server.c（它们包含main函数）
+SRC_FILES = $(filter-out $(SRC_DIR)/client.c $(SRC_DIR)/server.c, $(wildcard $(SRC_DIR)/*.c))
+OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRC_FILES)) 
 
 
 default:all

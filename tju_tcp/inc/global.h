@@ -50,6 +50,11 @@
 #define CONGESTION_AVOIDANCE 1
 #define FAST_RECOVERY 2
 
+// TCP 连接关闭参数
+#define MSL 60                    // Maximum Segment Lifetime (秒)
+#define TIME_WAIT_TIMEOUT (2*MSL) // TIME_WAIT状态超时时间（2MSL = 120秒）
+#define FIN_WAIT_TIMEOUT 60       // FIN_WAIT_2状态最大等待时间（秒）
+
 // TCP 接受窗口大小
 #define TCP_RECVWN_SIZE 32*MAX_DLEN // 比如最多放32个满载数据包
 
@@ -88,6 +93,17 @@ typedef struct {
   	receiver_window_t* wnd_recv;
 } window_t;
 
+// Accept队列结构 - 用于LISTEN socket维护已完成连接的队列
+#define ACCEPT_QUEUE_SIZE 32
+typedef struct {
+	void* conn_queue[ACCEPT_QUEUE_SIZE];  // 存储tju_tcp_t*指针
+	int queue_head;
+	int queue_tail;
+	int queue_size;
+	pthread_mutex_t queue_lock;
+	pthread_cond_t queue_cond;  // 队列非空时唤醒accept
+} accept_queue_t;
+
 typedef struct {
 	uint32_t ip;
 	uint16_t port;
@@ -101,6 +117,26 @@ typedef struct {
 	tju_sock_addr bind_addr; // 存放bind和listen时该socket绑定的IP和端口
 	tju_sock_addr established_local_addr; // 存放建立连接后 本机的 IP和端口
 	tju_sock_addr established_remote_addr; // 存放建立连接后 连接对方的 IP和端口
+
+	// ========== RFC 793 序列号管理变量 ==========
+	uint32_t ISS;        // Initial Send Sequence Number
+	uint32_t IRS;        // Initial Receive Sequence Number
+	uint32_t SND_UNA;    // Send Unacknowledged
+	uint32_t SND_NXT;    // Send Next
+	uint32_t RCV_NXT;    // Receive Next
+	// ===========================================
+
+	// Accept队列 (仅LISTEN状态的socket使用)
+	accept_queue_t* accept_queue;
+
+	// 对于SYN_RECV状态的连接，指向对应的LISTEN socket
+	void* parent_listen_sock;  // 实际类型是tju_tcp_t*
+
+	// 连接关闭控制
+	int fin_sent;              // 是否已发送FIN（0=未发送，1=已发送）
+	int fin_acked;             // FIN是否已被确认（0=未确认，1=已确认）
+	uint32_t FIN_SEQ;          // 发送的FIN序列号
+	struct timeval close_time; // 进入TIME_WAIT的时间
 
 	pthread_mutex_t send_lock; // 发送数据锁
 	char* sending_buf; // 发送数据缓存区
