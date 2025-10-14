@@ -6,9 +6,27 @@ BUILD_DIR = $(TOP_DIR)/build
 CC=gcc
 FLAGS = -pthread -g -ggdb -DDEBUG -I$(INC_DIR)
 
-# 自动识别src目录下的所有.c文件并生成对应的.o文件列表
-SRC_FILES = $(filter-out $(SRC_DIR)/client.c $(SRC_DIR)/server.c, $(wildcard $(SRC_DIR)/*.c))
-OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRC_FILES)) 
+# ==================== CUBIC Congestion Control (Optional Module) ====================
+# To disable CUBIC support, comment out the following line:
+ENABLE_CUBIC = 1
+
+ifdef ENABLE_CUBIC
+    FLAGS += -DENABLE_CUBIC
+    CUBIC_OBJ = $(BUILD_DIR)/cubic.o
+else
+    CUBIC_OBJ =
+endif
+# ===================================================================================
+
+OBJS = $(BUILD_DIR)/tju_packet.o \
+	   $(BUILD_DIR)/kernel.o \
+	   $(BUILD_DIR)/tju_tcp.o \
+	   $(BUILD_DIR)/retransmission.o \
+	   $(BUILD_DIR)/ofo_buffer.o \
+	   $(BUILD_DIR)/trace.o \
+	   $(CUBIC_OBJ)
+
+
 
 default:all
 

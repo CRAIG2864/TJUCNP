@@ -1,0 +1,183 @@
+@techreport{rfc793,
+  author = {J. Postel},
+  title = {{Transmission Control Protocol}},
+  howpublished = {RFC 793},
+  type = {RFC},
+  number = {793},
+  year = {1981},
+  month = sep,
+  issn = {2070-1721},
+  publisher = {RFC Editor},
+  institution = {RFC Editor},
+  url = {https://www.rfc-editor.org/rfc/rfc793.txt},
+  note = {STD 7}
+}
+
+@article{mathis1997macroscopic,
+  title={The macroscopic behavior of the {TCP} congestion avoidance algorithm},
+  author={Mathis, Matthew and Semke, Jeffrey and Mahdavi, Jamshid and Ott, Teunis},
+  journal={ACM SIGCOMM Computer Communication Review},
+  volume={27},
+  number={3},
+  pages={67--82},
+  year={1997},
+  publisher={ACM New York, NY, USA},
+  doi={10.1145/263932.264023}
+}
+
+@article{jacobson1988congestion,
+  title={Congestion avoidance and control},
+  author={Jacobson, Van},
+  journal={ACM SIGCOMM Computer Communication Review},
+  volume={18},
+  number={4},
+  pages={314--329},
+  year={1988},
+  publisher={ACM New York, NY, USA},
+  doi={10.1145/52325.52356}
+}
+
+% ==================== RFC 文档 ====================
+
+@techreport{rfc6298,
+  author = {V. Paxson and M. Allman and J. Chu and M. Sargent},
+  title = {{Computing TCP's Retransmission Timer}},
+  howpublished = {RFC 6298},
+  type = {RFC},
+  number = {6298},
+  year = {2011},
+  month = jun,
+  issn = {2070-1721},
+  publisher = {RFC Editor},
+  institution = {RFC Editor},
+  url = {https://www.rfc-editor.org/rfc/rfc6298.txt}
+}
+
+@techreport{rfc8312,
+  author = {I. Rhee and L. Xu and S. Ha and A. Zimmermann and L. Eggert and R. Scheffenegger},
+  title = {{CUBIC for Fast Long-Distance Networks}},
+  howpublished = {RFC 8312},
+  type = {RFC},
+  number = {8312},
+  year = {2018},
+  month = feb,
+  issn = {2070-1721},
+  publisher = {RFC Editor},
+  institution = {RFC Editor},
+  url = {https://www.rfc-editor.org/rfc/rfc8312.txt}
+}
+
+@techreport{rfc6928,
+  author = {J. Chu and N. Dukkipati and Y. Cheng and M. Mathis},
+  title = {{Increasing TCP's Initial Window}},
+  howpublished = {RFC 6928},
+  type = {RFC},
+  number = {6928},
+  year = {2013},
+  month = apr,
+  issn = {2070-1721},
+  publisher = {RFC Editor},
+  institution = {RFC Editor},
+  url = {https://www.rfc-editor.org/rfc/rfc6928.txt}
+}
+
+@techreport{rfc3042,
+  author = {M. Allman and H. Balakrishnan and S. Floyd},
+  title = {{Enhancing TCP's Loss Recovery Using Limited Transmit}},
+  howpublished = {RFC 3042},
+  type = {RFC},
+  number = {3042},
+  year = {2001},
+  month = jan,
+  issn = {2070-1721},
+  publisher = {RFC Editor},
+  institution = {RFC Editor},
+  url = {https://www.rfc-editor.org/rfc/rfc3042.txt}
+}
+
+@techreport{rfc2018,
+  author = {M. Mathis and J. Mahdavi and S. Floyd and A. Romanow},
+  title = {{TCP Selective Acknowledgment Options}},
+  howpublished = {RFC 2018},
+  type = {RFC},
+  number = {2018},
+  year = {1996},
+  month = oct,
+  issn = {2070-1721},
+  publisher = {RFC Editor},
+  institution = {RFC Editor},
+  url = {https://www.rfc-editor.org/rfc/rfc2018.txt}
+}
+
+% ==================== CUBIC 和 HyStart 相关文献 ====================
+
+@article{ha2008cubic,
+  title={{CUBIC}: a new {TCP}-friendly high-speed {TCP} variant},
+  author={Ha, Sangtae and Rhee, Injong and Xu, Lisong},
+  journal={ACM SIGOPS Operating Systems Review},
+  volume={42},
+  number={5},
+  pages={64--74},
+  year={2008},
+  publisher={ACM New York, NY, USA},
+  doi={10.1145/1400097.1400105}
+}
+
+@inproceedings{ha2011hystart,
+  title={{HyStart}: a practical {HyStart} slow start algorithm for {TCP}},
+  author={Ha, Sangtae and Rhee, Injong},
+  booktitle={IEEE INFOCOM 2011},
+  pages={594--602},
+  year={2011},
+  organization={IEEE},
+  doi={10.1109/INFCOM.2011.5935143}
+}
+
+% ==================== 现代 TCP 改进机制 ====================
+
+@inproceedings{dukkipati2013tail,
+  title={Tail loss probe ({TLP}): an algorithm for fast recovery of tail losses},
+  author={Dukkipati, Nandita and Cardwell, Neal and Cheng, Yuchung and Mathis, Matt},
+  booktitle={Internet-Draft draft-dukkipati-tcpm-tcp-loss-probe-01},
+  year={2013},
+  organization={IETF}
+}
+
+@inproceedings{mathis2013proportional,
+  title={Proportional rate reduction for {TCP}},
+  author={Mathis, Matt and Dukkipati, Nandita and Cheng, Yuchung},
+  booktitle={Proceedings of the ACM SIGCOMM Internet Measurement Conference},
+  pages={155--170},
+  year={2013},
+  doi={10.1145/2398776.2398796}
+}
+
+@article{cheng2020rack,
+  title={{RACK}: a time-based fast loss detection algorithm for {TCP}},
+  author={Cheng, Yuchung and Cardwell, Neal and Dukkipati, Nandita and Jha, Priyaranjan},
+  journal={RFC 8985},
+  year={2021},
+  publisher={RFC Editor}
+}
+
+% ==================== TCP 性能分析相关 ====================
+
+@inproceedings{padhye1998model,
+  title={Modeling {TCP} throughput: A simple model and its empirical validation},
+  author={Padhye, Jitendra and Firoiu, Victor and Towsley, Don F and Kurose, James F},
+  booktitle={ACM SIGCOMM Computer Communication Review},
+  volume={28},
+  number={4},
+  pages={303--314},
+  year={1998},
+  organization={ACM},
+  doi={10.1145/285243.285291}
+}
+
+@article{floyd2003highspeed,
+  title={{HighSpeed TCP} for large congestion windows},
+  author={Floyd, Sally},
+  journal={RFC 3649},
+  year={2003},
+  publisher={RFC Editor}
+}

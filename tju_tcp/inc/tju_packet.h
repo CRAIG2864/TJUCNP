@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <stddef.h>
 #include "global.h"
 
 
@@ -57,6 +58,17 @@ tju_packet_t* create_packet(uint16_t src, uint16_t dst, uint32_t seq,
 char* create_packet_buf(uint16_t src, uint16_t dst, uint32_t seq, uint32_t ack,
     uint16_t hlen, uint16_t plen, uint8_t flags, uint16_t adv_window, 
     uint8_t ext, char* data, int len);
+
+/*
+ 计算Internet Checksum (ones' complement) 用于(header + data)
+ */
+uint16_t tju_checksum(const char* buf, size_t len);
+
+/*
+ 校验收到的包：对前 plen-2 字节(header+data)计算校验和，与末尾2字节比较
+ 返回1表示通过，0表示失败
+ */
+int tju_verify_checksum(const char* pkt, uint16_t plen);
 
 /*
  清除一个tju_packet_t的内存占用

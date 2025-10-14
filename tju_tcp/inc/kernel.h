@@ -7,6 +7,7 @@
 #include "tju_tcp.h"
 
 #define MAX_SOCK 32
+
 tju_tcp_t* listen_socks[MAX_SOCK];
 tju_tcp_t* established_socks[MAX_SOCK];
 
@@ -14,6 +15,11 @@ tju_tcp_t* established_socks[MAX_SOCK];
 模拟Linux内核收到一份TCP报文的处理函数
 */
 void onTCPPocket(char* pkt);
+
+/*
+根据地址找到对应的监听socket
+*/
+tju_tcp_t* find_listen_socket(tju_sock_addr addr);
 
 
 /*

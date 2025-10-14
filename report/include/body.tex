@@ -1,0 +1,2674 @@
+% !Mode:: "TeX:UTF-8"
+
+\chapter{任务要求}
+
+\section{协议实现核心问题}
+
+本实践旨在通过UDP的不可靠传输构建可靠的TCP语义，主要解决：
+
+\begin{enumerate}
+    \item 在无连接、不可靠的UDP基础上实现面向连接的可靠数据传输；
+    \item 在用户态模拟内核态的协议栈功能，在可控的网络环境中验证协议的正确性和性能。
+    \item TJU\_TCP需严格遵循RFC793和RFC5681标准，采用20字节简化包头设计，实现与标准TCP语义一致的连接管理、可靠传输、流量控制和拥塞控制功能。
+\end{enumerate}
+
+\section{连接管理问题}
+
+\begin{enumerate}
+    \item 三次握手建立连接：实现RFC793定义的Basic 3-Way Handshake，解决UDP环境下的连接建立问题；需处理SYN、SYN-ACK、ACK任意包丢失的情况，维护FSM（CLOSED→LISTEN→SYN-SENT→SYN-RECEIVED→ESTABLISHED），确保在丢包和延迟环境下正确建立连接。
+    \item 四次挥手关闭连接：实现标准的连接关闭流程，支持双方先后断开和同时断开场景。关键问题是实现优雅关闭，确保发送缓冲区数据完全传输后再关闭连接，正确处理FIN-WAIT-1、FIN-WAIT-2、CLOSING、TIME-WAIT等关闭状态。
+\end{enumerate}
+
+\section{可靠数据传输问题}
+
+\begin{enumerate}
+    \item 滑动窗口机制：发送端维护发送窗口管理未确认数据包，接收端维护接收窗口实现按序接收，解决流水线传输的效率和可靠性问题。
+    \item 差错检测与重传：实现checksum校验检测数据损坏，采用累积ACK机制确认按序数据，实现快速重传算法解决丢包检测问题。
+    \item 超时重传机制：根据RFC793要求实现RTT估计和RTO计算，采用指数加权移动平均算法动态调整超时值，解决网络延迟变化下的重传时机问题。
+    \item 性能要求：在延迟<300ms、丢包率<10\%环境下实现100MB数据可靠传输，传输时间<60秒。
+\end{enumerate}
+
+\section{流量控制问题}
+
+解决发送速率超过接收处理能力的问题：
+
+接收端通过"Advertised Window"字段实时通告缓冲区可用空间，发送端据此调整发送窗口大小；特别处理零窗口情况，实现窗口探测机制以指数退避间隔检测窗口重新打开。
+
+\section{拥塞控制问题}
+
+实现TCP Reno算法解决网络拥塞问题：
+
+\begin{enumerate}
+    \item 慢启动：cwnd从1个MSS开始指数增长至ssthresh
+    \item 拥塞避免：cwnd线性增长，每RTT增加1个MSS
+    \item 快速恢复：检测到丢包时快速调整cwnd和ssthresh，避免网络崩溃
+\end{enumerate}
+
+因此，我们将整个任务的架构的图示绘制如下：
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1.1\textwidth]{figures/task_architecture.png}
+  \caption{任务架构与问题分析图（来源：plantUML脚本自绘）}
+  \label{fig:task_architecture}
+\end{figure}
+
+
+\chapter{协议设计}
+
+\section{总体设计}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1.15\textwidth]{figures/overall_design.png}
+  \caption{总体设计图（来源：plantUML脚本自绘）}
+  \label{fig:overall_design}
+\end{figure}
+
+本系统在用户态以UDP为承载，实现与标准TCP语义对齐的TJU\_TCP协议栈\cite{rfc793}。架构采用分层与"数据面/控制面"双通道设计：
+
+\begin{enumerate}
+    \item 应用接口层负责与外部调用对接；连接管理层提供三次握手/四次挥手FSM；
+    \item 可靠传输层实现滑动窗口、ACK策略、超时与快速重传；
+    \item 流量控制层基于接收端通告窗口对发送速率进行背压；
+    \item 拥塞控制层按RFC5681实现Reno的慢启动、拥塞避免与快速恢复；
+    \item 报文层进行20字节简化TJU\_TCP头封装并通过UDP发送。
+\end{enumerate}
+
+\section{连接管理的设计}
+
+\subsection{主要数据结构}
+
+首先是套接字控制块 tju\_tcp\_t (inc/global.h) 中的TCP控制块、报文头字段 tju\_header\_t / 常量（tju\_packet.h）以及内核映射与分发（kernel.c / kernel.h）的数据结构：
+
+% TCP控制块 tju_tcp_t
+\begin{longtable}{p{7cm}p{8cm}}
+  \caption{TCP控制块 tju\_tcp\_t} \\
+  \label{tab:tju_tcp_t} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  state（取值 CLOSED/LISTEN等） & 驱动连接管理的有限状态机（FSM） \\
+  bind\_addr & 监听阶段的本地IP与端口，套接字定位 \\
+  established\_local\_addr & 建连后本端IP与端口（四元组之一） \\
+  established\_remote\_addr & 建连后对端IP与端口（四元组之一） \\
+  client\_seq/server\_seq & 客户端/服务端ISN，用于握手/挥手 \\
+  client\_nextseq/server\_nextseq & 本端下一发送序号（含SYN消耗序号） \\
+  send\_lock/recv\_lock & 发送/接收路径互斥，保障并发安全 \\
+  sending\_buf/sending\_len & 发送缓冲区与长度，关闭前需落空 \\
+  received\_buf/received\_len & 接收缓冲区与长度，配合阻塞/唤醒 \\
+  wait\_cond & 条件变量；用于connect等阻塞点唤醒 \\
+  window.wnd\_send/window.wnd\_recv & 发送/接收窗口指针 \\
+  accept\_queue & 监听套接字的已建连队列 \\
+  retransmission.rto & 当前重传超时（RTO，微秒） \\
+  retransmission.srtt/retransmission.rttvar & 平滑RTT与RTT方差（RTO估计） \\
+  retransmission.retransmission\_queue & 重传定时器链表头（报文入队） \\
+  retransmission.retransmission\_count & 重传队列元素个数 \\
+\end{longtable}
+
+% 报文头字段 tju_header_t
+\begin{longtable}{p{7cm}p{8cm}}
+  \caption{报文头字段 tju\_header\_t} \\
+  \label{tab:tju_header_t} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  source\_port / destination\_port & 源/目的端口 \\
+  seq\_num / ack\_num & 序列号/确认号 \\
+  hlen / plen & 头长（固定20）/包总长（$\le$1400） \\
+  flags & 标志位组合（握手/挥手/ACK匹配） \\
+  advertised\_window & 通告窗口（流量控制相关） \\
+  ext & 填充字节（对齐到20字节） \\
+  SYN\_FLAG\_MASK等 & 标志位掩码，FSM状态跃迁的判据 \\
+\end{longtable}
+
+% 内核映射与分发结构体
+\begin{longtable}{p{7cm}p{8cm}}
+  \caption{内核映射与分发结构体} \\
+  \label{tab:kernel_dispatch} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  listen\_socks[MAX\_SOCK] & 监听套接字哈希表（本地IP/端口索引） \\
+  established\_socks[MAX\_SOCK] & 已连接套接字哈希表（本地/远端四元组索引） \\
+  cal\_hash(local\_ip, local\_port, remote\_ip, remote\_port) & 四元组到桶位的哈希函数 \\
+  onTCPPocket(pkt) & 内核分发入口：优先匹配已连接的套接字，否则匹配监听得到的套接字 \\
+\end{longtable}
+
+
+\subsection{状态机与时序设计}
+
+首先，对于三次握手（连接建立，RFC793 Sec 3.4）来说：
+
+\textbf{主动方（客户端，tju\_connect）：}
+
+\begin{enumerate}[label=\Alph*.]
+    \item 发送 SYN(seq=client\_seq)，state=SYN\_SENT，client\_nextseq=client\_seq+1，注册重传定时器。
+    \item 收到 SYN+ACK(seq=s, ack=client\_seq+1) 后：记录对端 ISN（server\_seq=s，server\_nextseq=s+1），回套接字ACK(seq=client\_nextseq, ack=server\_nextseq)，确认我方 SYN 并更新 RTT/RTO，状态转 ESTABLISHED，唤醒等待线程。
+\end{enumerate}
+
+\textbf{被动方（服务端，tju\_listen + 内核分发）：}
+
+\begin{enumerate}[label=\Alph*.]
+    \item LISTEN 收到SYN(seq=c)：派生新tcp结构体，state=SYN\_RECV，选 server\_seq，发送 SYN+ACK(seq=server\_seq, ack=c+1)，server\_nextseq++，加入重传队列并注册 established\_socks。
+    \item SYN\_RECV 收到ACK(ack=server\_nextseq)：handle\_packet\_ack() 确认 SYN+ACK，state=ESTABLISHED，将连接入 accept\_queue，唤醒 tju\_accept。
+\end{enumerate}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1.1\textwidth]{figures/four_way_handshake.png}
+  \caption{四次挥手时序图（来源：plantuml自绘）}
+  \label{fig:four_way_handshake}
+\end{figure}
+
+对于四次挥手（连接关闭，RFC793）来说：
+
+\textbf{主动关闭（tju\_close 于 ESTABLISHED）：}
+
+\begin{enumerate}[label=\Alph*.]
+    \item 等待 sending\_len==0（优雅关闭）→ 发送 FIN+ACK(seq=my\_nextseq, ack=peer\_nextseq)，my\_nextseq++，入重传队列，state=FIN\_WAIT\_1。
+    \item 收到对端 ACK：handle\_packet\_ack()，state→FIN\_WAIT\_2；随后收到对端 FIN：回 ACK。示例实现中为配合验收，直接转 CLOSED（未显式 2MSL）。
+\end{enumerate}
+
+\textbf{同时关闭（双方均发 FIN）：}
+
+双方互收 FIN+ACK；主动方确认自发 FIN 后回最后 ACK，state：FIN\_WAIT\_1→CLOSING→CLOSED。
+
+\textbf{被动关闭（对端先发 FIN）：}
+
+ESTABLISHED 收到 FIN：回 ACK，state=CLOSE\_WAIT；应用调用 tju\_close() 再发 FIN，转 LAST\_ACK；对端回 ACK 后 CLOSED。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1.1\textwidth]{figures/four_way_handshake.png}
+  \caption{四次挥手时序图（来源：plantuml自绘）}
+  \label{fig:four_way_handshake}
+\end{figure}
+
+\subsection{协议规则与异常处理}
+
+首先是序列号与ACK规则：
+
+\begin{enumerate}[label=\Alph*.]
+    \item SYN/FIN 消耗一个序号：发送后相应 nextseq++；对端接收后 ack 指向"最后成功接收序号+1"。
+    \item 普通 ACK 不消耗序号；SYN+ACK 既承载 SYN 又确认对端 SYN。
+    \item 连接建立阶段对ACK进行显式匹配并调用函数以清理重传队列与更新RTT。
+\end{enumerate}
+
+其次是乱序与重复报文规则：
+
+\begin{enumerate}[label=\Alph*.]
+    \item 连接握手路径对标志位组合严格匹配（仅在预期状态接受相应报文）；
+    \item 重复 SYN+ACK 或 ACK 将触发幂等处理，不破坏FSM。
+\end{enumerate}
+
+然后是超时重传与监听分发规则：
+
+\begin{enumerate}[label=\Alph*.]
+    \item add\_retransmission\_timer() 为关键控制报文建立定时器；
+    \item check\_retransmission\_timeouts() 触发超时重发并指数退避（$\times$2），超过最大重试将关闭连接并清理资源，避免死等待。
+    \item RTT/RTO 按 RFC6298 思路估计（SRTT/RTTVAR/最小与最大RTO夹取），在 handle\_packet\_ack() 中以实际往返样本更新，改善握手/挥手与数据传输期间的超时策略稳定性。
+    \item 模拟内核依据四元组先查 established\_socks，再查 listen\_socks，保障监听套接字只处理 SYN，已连接套接字处理握手后续、数据与关闭报文；
+\end{enumerate}
+
+综上总数，整体的接口协作与时序整合为：
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1\textwidth]{figures/interface_collaboration.png}
+  \caption{接口协作与时序整合图（来源：plantUML自绘）}
+  \label{fig:interface_collaboration}
+\end{figure}
+
+
+\section{可靠数据传输的设计}
+
+\subsection{主要数据结构}
+
+首先是报文与校验（数据面相关）结构，对3.2.1做补充：
+
+\begin{longtable}{p{4cm}p{9cm}}
+  \caption{对套接字控制块 tju\_tcp\_t的补充1} \\
+  \label{tab:tju_tcp_supplement1} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  sent\_time & 发送时间（struct timeval），用于RTT样本采集 \\
+  data* & 报文负载指针，指向实际数据内容 \\
+\end{longtable}
+
+然后是发送路径与发送队列（数据传输专用）数据结构send\_seg\_t：
+
+\begin{longtable}{p{4cm}p{9cm}}
+  \caption{发送路径与发送队列send\_seg\_t} \\
+  \label{tab:send_seg_t} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  seq & 分片起始序号 \\
+  len & 分片数据长度 \\
+  acked & 是否已被累计ACK确认（布尔值） \\
+  retransmitted & 是否发生过重传（布尔值） \\
+  send\_time & 该分片发送时间（struct timeval），用于RTT计算 \\
+  pkt* & 原始包缓存指针，用于快速重传时直接重发 \\
+  pkt\_len & 原始包长度 \\
+  next* & 链表指针，指向下一个发送段，形成发送队列 \\
+\end{longtable}
+
+附加对tju\_tcp\_t数据结构体的补充：
+
+\begin{longtable}{p{5cm}p{8cm}}
+  \caption{对套接字控制块 tju\_tcp\_t的补充2} \\
+  \label{tab:tju_tcp_supplement2} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  snd\_head* & 发送队列头指针，指向第一个未确认的发送段 \\
+  bytes\_in\_flight & 在途字节数，已发送但未收到ACK的数据量 \\
+  last\_acked & 最近一次累计确认序号，用于检测重复ACK \\
+  dup\_ack\_count & 重复ACK计数器，达到3触发快速重传 \\
+  peer\_adv\_window\_mss & 对端通告窗口大小（单位：MSS个数） \\
+  adv\_window\_current & 本端当前通告窗口（单位：MSS个数） \\
+  zero\_window & 零窗口探测状态标志位 \\
+  last\_probe\_time & 上次零窗口探测时间（struct timeval） \\
+\end{longtable}
+
+接着是重传定时器与RTO估计（将3.2中的rto/srtt/rttvar细化到队列节点层面）的结构体retransmission\_timer\_t（重传队列节点）：
+
+\begin{longtable}{p{4cm}p{9cm}}
+  \caption{重传定时器与RTO估计结构体retransmission\_timer\_t} \\
+  \label{tab:retransmission_timer_t} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  seq\_num & 该计时器对应的报文起始序号，用于匹配ACK \\
+  send\_time & 报文发送时间（struct timeval），用于RTT采样 \\
+  timeout & 到期时间（struct timeval），超时即触发重传 \\
+  retries & 已重试次数；上限为3次，超过则放弃连接 \\
+  packet\_data* & 完整报文副本指针，用于超时重发 \\
+  packet\_len & 报文长度 \\
+  next* & 单链表结构，指向下一个定时器节点 \\
+\end{longtable}
+
+在处理接收乱序缓存方面，本项目采用OFO，红黑树实现：
+
+首先是红黑树节点，存放乱序数据段ofo\_node\_t：
+
+\begin{longtable}{p{4.5cm}p{8.5cm}}
+  \caption{红黑树节点ofo\_node\_t} \\
+  \label{tab:ofo_node_t} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  seq & 段起始序号，作为红黑树的键值 \\
+  len & 段长度（字节数） \\
+  data* & 段数据副本指针，保存实际的乱序数据 \\
+  color & RB颜色标志：0=BLACK（黑色），1=RED（红色） \\
+  parent* & 红黑树父节点指针 \\
+  left* & 红黑树左子节点指针 \\
+  right* & 红黑树右子节点指针 \\
+\end{longtable}
+
+其次是相关的全局变量：
+\begin{longtable}{p{4cm}p{9cm}}
+  \caption{红黑树相关全局变量} \\
+  \label{tab:ofo_global_vars} \\
+  \toprule
+  \textbf{全局变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{全局变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  OFO\_TNULL & 全局黑色哨兵节点（struct ofo\_node），作为所有叶子节点的占位符，统一边界处理 \\
+  ofo\_root* & 乱序红黑树根指针（tju\_tcp\_t中），指向树的根节点 \\
+  recv\_ofo\_bytes & OFO缓存占用字节数（tju\_tcp\_t中），与received\_len共同决定可用空间 \\
+  rcv\_nxt & 期望的下一个按序字节序号（tju\_tcp\_t中），用于判断数据是否按序 \\
+\end{longtable}
+
+\subsection{协议规则设计}
+
+本节将分别阐述可靠数据传输的7个关键机制的协议规则设计，这些规则严格基于RFC793标准并结合本项目的实际实现。
+
+\subsubsection{发送端缓冲区与滑动窗口机制}
+
+发送端维护一个基于链表的发送队列（snd\_head），实现滑动窗口的核心功能：
+
+\textbf{队列结构}：每个节点（send\_seg\_t）包含序号、长度、ACK状态、重传标记、发送时间及原始报文副本。
+
+\textbf{在途字节管理}：
+\begin{equation}
+bytes\_in\_flight = \sum_{seg \in send\_queue} seg.len \quad (\text{仅统计未确认段})
+\end{equation}
+
+\textbf{发送窗口约束条件}：
+\begin{equation}
+\label{eq:send_window_constraint}
+bytes\_in\_flight + chunk\_size \le peer\_adv\_window\_mss \times MSS
+\end{equation}
+
+其中 $peer\_adv\_window\_mss$ 为对端通告的接收窗口（单位：MSS个数），$MSS = MAX\_DLEN = 1400$ 字节。
+
+\textbf{窗口滑动规则}：收到累积ACK时，释放所有 $end\_seq \le ack$ 的队首段，同步更新 $bytes\_in\_flight$ 并释放对应的重传定时器。
+
+\subsubsection{接收端缓冲区与滑动窗口机制}
+
+接收端采用"有序缓冲 + 乱序缓存"的双层结构，精确控制接收窗口通告：
+
+\textbf{缓冲空间划分}：
+\begin{itemize}
+    \item received\_buf：存放已按序接收、等待应用层读取的数据（长度：received\_len）
+    \item OFO红黑树：存放乱序到达的数据段（占用：recv\_ofo\_bytes）
+\end{itemize}
+
+\textbf{接收窗口计算}：
+\begin{equation}
+\label{eq:recv_window_calc}
+\begin{aligned}
+&free\_space = TCP\_RECVWN\_SIZE - received\_len - recv\_ofo\_bytes \\
+&adv\_window\_mss = \lfloor free\_space / MSS \rfloor \\
+&\text{若 } free\_space > 0 \text{ 且 } adv\_window\_mss = 0，\text{则强制 } adv\_window\_mss \leftarrow 1
+\end{aligned}
+\end{equation}
+
+\textbf{数据接收规则}：
+\begin{itemize}
+    \item 若 $seq = rcv\_nxt$：按序数据，写入 received\_buf，更新 $rcv\_nxt$，并尝试从OFO排空连续段
+    \item 若 $seq > rcv\_nxt$：乱序数据，插入OFO红黑树并尝试与前驱/后继合并
+    \item 若 $seq < rcv\_nxt$：重复数据，直接丢弃负载但仍回发ACK
+\end{itemize}
+
+\textbf{窗口通告时机}：每次处理完数据包（无论按序或乱序）后，立即计算并在ACK中通告最新的接收窗口。
+
+\subsubsection{数据包校验和（Checksum）机制}
+
+本项目采用16位ones' complement校验和，仅对含数据的报文进行校验：
+
+\textbf{校验和计算}（发送端）：
+\begin{equation}
+checksum = \sim \left( \sum_{i=0}^{n-1} word_i \bmod 2^{16} \right)
+\end{equation}
+
+其中 $word_i$ 为16位大端序字，求和时进位回卷（carry wraparound）。
+
+\textbf{追加规则}：
+\begin{itemize}
+    \item 含数据报文（$plen > hlen$）：在包尾追加2字节校验和，更新 $plen \leftarrow plen + 2$
+    \item 纯控制报文（$plen = hlen = 20$）：不追加校验和，保持20字节
+\end{itemize}
+
+\textbf{校验规则}（接收端）：
+\begin{equation}
+\text{校验通过} \Leftrightarrow tju\_checksum(pkt[0..plen-2]) = stored\_checksum
+\end{equation}
+
+校验失败的报文直接丢弃，不进入后续处理流程。
+
+\subsubsection{累积确认（Cumulative ACK）机制}
+
+累积ACK是TCP可靠性的核心，允许接收方用单个ACK确认多个连续段：
+
+\textbf{ACK语义}：$ack = N$ 表示"已成功接收所有 $seq < N$ 的字节，期待下一个字节序号为 $N$"。
+
+\textbf{发送队列清理规则}：
+\begin{equation}
+\forall seg \in send\_queue: \quad seg.end\_seq = seg.seq + seg.len \le ack \Rightarrow \text{释放该段}
+\end{equation}
+
+\textbf{清理流程}：
+\begin{enumerate}
+    \item 遍历发送队列，从队首开始检查
+    \item 若 $seg.end\_seq \le ack$：从队列移除、释放内存、更新 $bytes\_in\_flight$
+    \item 同步调用 $handle\_packet\_ack(ack)$ 清理重传定时器并采样RTT
+    \item 更新 $last\_acked \leftarrow ack$，重置 $dup\_ack\_count \leftarrow 0$
+\end{enumerate}
+
+\subsubsection{快速重传（Fast Retransmit）机制}
+
+快速重传通过检测重复ACK提前触发重传，无需等待RTO超时：
+
+\textbf{重复ACK检测}：
+\begin{equation}
+dup\_ack\_count++, \quad \text{当} \quad ack = last\_acked \quad \text{（序号未前进）}
+\end{equation}
+
+\textbf{触发条件}：
+\begin{equation}
+dup\_ack\_count \ge 3 \quad \land \quad send\_queue \neq \emptyset \Rightarrow \text{快速重传队首段}
+\end{equation}
+
+\textbf{重传操作}：
+\begin{enumerate}
+    \item 获取队首段（snd\_head）的原始报文副本
+    \item 立即重发该报文（sendToLayer3）
+    \item 若该段的重传定时器不存在，则添加；否则复用现有定时器
+    \item 重置 $dup\_ack\_count \leftarrow 0$
+\end{enumerate}
+
+\textbf{防重复保护}：通过 $retransmission\_timer\_exists(seq)$ 检查，避免为同一段重复添加定时器。
+
+\subsubsection{丢包检测机制}
+
+本项目通过两种互补机制检测丢包：
+
+\textbf{方法一：重复ACK检测}（接收方视角）
+\begin{itemize}
+    \item 接收方收到乱序数据（$seq > rcv\_nxt$），说明中间存在未到达的包
+    \item 立即回发ACK（$ack = rcv\_nxt$），通知发送方期望序号
+    \item 发送方收到3个相同ACK后触发快速重传（见3.3.5）
+\end{itemize}
+
+\textbf{方法二：超时重传检测}（发送方视角）
+\begin{itemize}
+    \item 每个发送段在重传队列中注册定时器，记录 $timeout = send\_time + RTO$
+    \item 周期性扫描队列，检查 $current\_time \ge timeout$ 的段
+    \item 若检测到超时，执行指数退避重传（见3.3.7）
+\end{itemize}
+
+\textbf{双重保障}：快速重传提供低时延恢复（通常几个RTT内），超时重传作为最终保障（处理ACK丢失等极端情况）。
+
+\subsubsection{RTT估计与RTO计算}
+
+严格遵循RFC 6298标准\cite{rfc6298}，使用指数加权移动平均（EWMA）估计RTT并计算RTO：
+
+\textbf{常量定义}：
+\begin{equation}
+\alpha = \frac{1}{8}, \quad \beta = \frac{1}{4}, \quad K = 4
+\end{equation}
+
+\textbf{首次RTT测量}（初始化）：
+\begin{equation}
+\begin{aligned}
+SRTT &\leftarrow R \\
+RTTVAR &\leftarrow R / 2 \\
+RTO &\leftarrow SRTT + K \times RTTVAR
+\end{aligned}
+\end{equation}
+
+\textbf{后续RTT更新}：
+\begin{equation}
+\begin{aligned}
+RTTVAR &\leftarrow (1 - \beta) \times RTTVAR + \beta \times |SRTT - R| \\
+SRTT &\leftarrow (1 - \alpha) \times SRTT + \alpha \times R \\
+RTO &\leftarrow SRTT + K \times RTTVAR
+\end{aligned}
+\end{equation}
+
+\textbf{RTO边界限制}：
+\begin{equation}
+RTO \in [200ms, 10s] \quad (\text{优化局域网性能，下限从RFC推荐的1s降至200ms})
+\end{equation}
+
+\textbf{指数退避}（重传时）：
+\begin{equation}
+RTO_{new} \leftarrow \min(RTO \times 2^{retries-1}, 10s)
+\end{equation}
+
+\textbf{RTT采样规则}：
+\begin{itemize}
+    \item 仅对首次发送的段采样（Karn算法：忽略重传段）
+    \item 采样点：收到ACK时，计算 $R = current\_time - send\_time$
+    \item 调用 $update\_rtt(R)$ 更新SRTT/RTTVAR/RTO
+\end{itemize}
+
+\subsection{乱序接收缓存的设计（OFO红黑树）}
+
+\subsubsection{设计动机与目标}
+
+传统的链表实现在查找、插入和合并操作上的时间复杂度为 $O(n)$，在高延迟、高丢包的网络环境下性能退化严重。本项目采用\textbf{红黑树（Red-Black Tree）}作为Out-of-Order（OFO）缓存的数据结构，实现以下设计目标：
+
+\begin{enumerate}
+    \item \textbf{高效查找}：以序列号（seq）为键值，在 $O(\log n)$ 时间内定位目标段或其插入位置
+    \item \textbf{有序遍历}：支持高效的中序遍历，便于按序提取连续数据段
+    \item \textbf{动态平衡}：通过旋转和重染色，保证树高为 $O(\log n)$，避免退化为链表
+    \item \textbf{段合并优化}：相邻或重叠段可高效定位并合并，减少内存碎片
+    \item \textbf{精确计数}：维护 $recv\_ofo\_bytes$ 不变量，确保接收窗口计算的准确性
+\end{enumerate}
+
+\subsubsection{红黑树的性质与操作}
+
+本设计采用标准的红黑树性质，确保树的平衡性和操作效率。红黑树是一种自平衡二叉搜索树，每个节点带有颜色属性（红色或黑色），可以证明树的高度满足：
+\begin{equation}
+h \le 2 \log_2(n + 1)
+\end{equation}
+
+其中 $h$ 为树高，$n$ 为节点数。这保证了所有基本操作的对数时间复杂度。
+
+在本项目的实现中OFO红黑树以\textbf{数据段的起始序列号}（seq）作为键值，比较规则为：
+\begin{equation}
+node_a < node_b \Leftrightarrow node_a.seq < node_b.seq
+\end{equation}
+
+为支持段合并，每个节点还存储段的结束序列号：
+\begin{equation}
+node.end = node.seq + node.len
+\end{equation}
+
+两个段是否可合并的判定条件为：
+\begin{equation}
+\text{可合并}(A, B) \Leftrightarrow A.end \ge B.seq \quad \text{或} \quad B.end \ge A.seq
+\end{equation}
+
+支持以下操作：
+
+\textbf{A.插入操作}：
+\begin{itemize}
+    \item \textbf{定位}：以 $seq$ 为键值，通过BST查找确定插入位置，复杂度 $O(\log n)$
+    \item \textbf{合并}：插入后立即检查前驱和后继，若满足合并条件则尝试合并
+    \item \textbf{容错实现}：若内存重分配（realloc）失败，保留多段而非丢弃数据（正确性优先）\\
+\end{itemize}
+
+\textbf{B.排空操作}：
+\begin{itemize}
+    \item \textbf{顺序性保证}：仅当最小节点 $min.seq = rcv\_nxt$ 时才投递，确保前缀连续
+    \item \textbf{空洞检测}：若 $min.seq > rcv\_nxt$，立即停止排空，等待缺失段到达
+    \item \textbf{级联投递}：每次投递后继续检查新的最小节点，实现批量排空\\
+\end{itemize}
+
+\textbf{C.删除操作}：
+\begin{itemize}
+    \item \textbf{哨兵保护}：使用全局哨兵节点 TNULL 统一处理 NIL 指针，避免空指针判断
+    \item \textbf{父指针维护}：删除时显式维护父指针，正确处理双黑节点的修复
+    \item \textbf{不变量维护}：删除时减少 $recv\_ofo\_bytes$，保证计数准确\\
+\end{itemize}
+
+\subsubsection{性能保证与复杂度分析}
+
+基于红黑树的平衡性，OFO缓存的各项操作具有以下性能保证：
+
+\begin{table}[h!]
+  \centering
+  \caption{OFO红黑树操作复杂度}
+  \label{tab:ofo_complexity}
+  \begin{tabular}{p{4cm}p{3cm}p{6cm}}
+    \toprule
+    \textbf{操作} & \textbf{时间复杂度} & \textbf{说明} \\
+    \midrule
+    插入段 & $O(\log n)$ & BST查找 + 旋转修复 \\
+    删除段 & $O(\log n)$ & BST删除 + 旋转修复 \\
+    查找最小段 & $O(\log n)$ & 最左节点查找 \\
+    查找前驱/后继 & $O(\log n)$ & 树的前驱/后继算法 \\
+    段合并 & $O(\log n)$ & 查找相邻段 + 删除 \\
+    排空连续段 & $O(k \log n)$ & $k$ 为连续段数量 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{空间复杂度}：$O(n)$，其中 $n$ 为乱序段数量。每个节点包含序号、长度、数据副本、颜色和三个指针（parent、left、right）。
+
+\textbf{最坏情况分析}：
+\begin{itemize}
+    \item \textbf{乱序场景}：所有数据包完全乱序到达，树中最多存在 $\lfloor \frac{RWND}{MSS} \rfloor$ 个节点
+    \item \textbf{丢包场景}：若中间包丢失，后续包持续缓存在树中，空间占用取决于窗口大小
+    \item \textbf{树高上界}：即使在最坏情况下，树高不超过 $2 \log_2(n + 1)$，保证对数性能
+\end{itemize}
+
+\textbf{相比链表的优势}：
+\begin{equation}
+\begin{aligned}
+T_{list} &= O(n) \quad \text{（链表插入需遍历定位）} \\
+T_{rbtree} &= O(\log n) \quad \text{（红黑树插入为对数）} \\
+\text{加速比} &= \frac{T_{list}}{T_{rbtree}} = \frac{n}{\log_2 n}
+\end{aligned}
+\end{equation}
+
+在高乱序场景下（如 $n = 100$ 个乱序段），加速比约为 $100 / 6.64 \approx 15$ 倍。
+
+\subsection{可靠数据传输工作流程}
+
+综上所述，可靠数据传输机制整合了发送端滑动窗口管理、接收端缓冲与窗口通告、校验和验证、累积ACK与快速重传、丢包检测以及动态RTO调整等多个协议规则，形成一个完整的端到端可靠传输系统。
+
+该系统的整体工作流程可以用有限状态机（FSM）表示如图\ref{fig:reliable_transmission_fsm}所示：
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=1.1\textwidth]{figures/reliable_transmission_fsm.png}
+  \caption{可靠数据传输FSM（来源：plantuml自绘）}
+  \label{fig:reliable_transmission_fsm}
+\end{figure}
+
+FSM展示了发送端和接收端在数据传输过程中的状态转换、事件触发条件以及对应的动作：
+
+\textbf{发送端流程}：
+\begin{enumerate}
+    \item \textbf{分片与缓冲}：将应用层数据分片（最大1398字节），追加校验和，缓存至发送队列
+    \item \textbf{窗口检查}：检查 $bytes\_in\_flight + chunk \le peer\_adv\_window \times MSS$
+    \item \textbf{发送与登记}：通过UDP发送，同时登记重传定时器（记录send\_time和timeout）
+    \item \textbf{等待ACK}：进入等待状态，由以下事件之一驱动：
+    \begin{itemize}
+        \item \textbf{收到新ACK}：累积清理发送队列，更新RTT/RTO，滑动窗口
+        \item \textbf{收到重复ACK}：$dup\_ack\_count++$，若$\ge 3$则快速重传队首
+        \item \textbf{超时事件}：RTO到期，指数退避重传（$RTO \times 2$），最多8次
+    \end{itemize}
+    \item \textbf{窗口恢复}：若检测到零窗口，发送探测包并阻塞等待窗口恢复信号
+\end{enumerate}
+
+\textbf{接收端流程}：
+\begin{enumerate}
+    \item \textbf{接收与校验}：从UDP接收报文，对含数据包执行checksum验证，失败则丢弃
+    \item \textbf{序号判断}：比较 $seq$ 与 $rcv\_nxt$
+    \begin{itemize}
+        \item 若 $seq = rcv\_nxt$：按序数据，写入received\_buf，更新$rcv\_nxt$，尝试OFO排空
+        \item 若 $seq > rcv\_nxt$：乱序数据，插入OFO红黑树并合并
+        \item 若 $seq < rcv\_nxt$：重复数据，丢弃负载（但仍回ACK）
+    \end{itemize}
+    \item \textbf{窗口计算}：计算 $free\_space = SIZE - received\_len - recv\_ofo\_bytes$
+    \item \textbf{回发ACK}：发送累积ACK（$ack = rcv\_nxt$），通告窗口（$adv\_window$）
+    \item \textbf{应用层读取}：应用调用tju\_recv后，释放received\_buf空间，窗口更新
+\end{enumerate}
+
+两端通过ACK反馈形成闭环，配合超时重传和快速重传的双重保障，实现高效可靠的数据传输。
+
+\newpage
+\section{流量控制的设计}
+
+流量控制是TCP协议的基石\cite{rfc793}，旨在精确匹配发送方的发送速率与接收方的处理能力，防止因接收端缓冲区不堪重负而导致的数据丢失。
+
+本项目的TJU\_TCP协议栈严格遵循RFC 793规范，设计了健壮的基于滑动窗口的端到端流量控制方案——该方案的核心是一个动态的闭环反馈系统：
+
+\begin{enumerate}
+    \item 接收方通过TCP头部的"通告窗口"（Advertised Window）字段，向发送方实时通告其剩余的缓冲区容量
+    \item 发送方则将此信息作为其发送决策的权威依据，达到速率的自适应调整
+\end{enumerate}
+
+\subsection{主要数据结构}
+
+为了构成了一个完整的状态机，精确跟踪和管理端到端的窗口动态，实现精细化的流量控制，套接字核心控制块 tju\_tcp\_t 中设计并扩展了以下关键字段：
+
+\begin{longtable}{p{5cm}p{8cm}}
+  \caption{对套接字控制块 tju\_tcp\_t的补充3}
+  \label{tab:tju_tcp_supplement3} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{变量名} & \textbf{变量含义} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  peer\_adv\_window\_mss & 对端通告的接收窗口大小（单位：MSS个数），流量控制的核心依据 \\
+  received\_len & 缓冲区中已按序接收、等待应用层读取的字节数 \\
+  recv\_ofo\_bytes & 乱序（OFO）缓存中存放的数据总字节数 \\
+  zero\_window & 零窗口探测状态标志位（布尔值） \\
+  last\_probe\_time & 上次探测时间戳（struct timeval），用于控制探测间隔 \\
+  send\_cond & 条件变量，用于唤醒因零窗口阻塞的发送线程 \\
+\end{longtable}
+
+\begin{longtable}{p{4.5cm}p{8.5cm}}
+  \caption{零窗口探测机制}
+  \label{tab:zero_window_probe} \\
+  \toprule
+  \textbf{机制要素} & \textbf{说明} \\
+  \midrule
+  \endfirsthead
+  
+  \multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+  \toprule
+  \textbf{机制要素} & \textbf{说明} \\
+  \midrule
+  \endhead
+  
+  \midrule
+  \multicolumn{2}{r}{{续下页}} \\
+  \endfoot
+  
+  \bottomrule
+  \endlastfoot
+  
+  探测触发条件 & 当对端通告窗口为0时（peer\_adv\_window\_mss == 0），激活零窗口状态 \\
+  探测间隔 & 固定200ms间隔，通过last\_probe\_time记录上次探测时间 \\
+  探测包内容 & 发送1字节数据（序列号为snd.nxt-1），符合RFC793零窗口探测标准 \\
+  阻塞与唤醒 & 发送线程通过pthread\_cond\_wait在send\_cond上阻塞；收到窗口恢复ACK后唤醒 \\
+  状态恢复 & 一旦收到窗口大于0的ACK，立即退出零窗口状态并恢复正常传输 \\
+\end{longtable}
+
+\subsection{协议规则设计}
+
+本节将分别阐述流量控制的3个关键机制的协议规则设计，这些规则严格基于RFC793标准并结合本项目的实际实现。
+
+\subsubsection{接收方缓冲区计算与窗口通告}
+
+接收方的核心职责是精确计算其可用缓冲区大小，并通过Advertised Window字段通告给发送方。本项目采用"整体缓冲"计算策略，同时考虑有序缓冲区和乱序OFO缓存：
+
+\textbf{可用空间计算规则}：
+
+接收方在每次发送ACK时，必须重新计算其可用缓冲空间。接收窗口的计算遵循公式\ref{eq:recv_window_calc}（见3.3.2.2节）：
+
+\begin{itemize}
+    \item 可用空间计算 窗口单位转换见公式\ref{eq:recv_window_calc}
+    \item 下限保护：若 $free\_space > 0$ 且 $adv\_window\_mss = 0$，则强制 $adv\_window\_mss \leftarrow 1$
+\end{itemize}
+
+按照项目统一要求：$TCP\_RECVWN\_SIZE = 5000 \times MSS = 7,000,000$ 字节
+
+\textbf{设计动机}：此计算策略确保同时考虑有序缓冲区（$received\_len$）和乱序缓存（$recv\_ofo\_bytes$）占用的空间，防止"隐性"缓冲区溢出。下限保护机制维持连接活性（Liveness），即使缓冲区接近满载（例如剩余100字节），仍通告1个MSS的窗口，避免连接僵死。\\
+
+\textbf{窗口通告时机}：
+\begin{enumerate}
+    \item 每次接收数据包后（无论按序、乱序或重复），立即计算并在ACK中通告最新窗口
+    \item 应用层调用 tju\_recv 读取数据后，若空间释放显著（从 $< MSS$ 增至 $\ge MSS$），主动发送窗口更新ACK
+\end{enumerate}
+
+\subsubsection{发送方窗口调整与速率控制}
+
+发送方根据接收方通告的Advertised Window调整其发送速率，实现端到端的流量控制闭环。
+
+\textbf{窗口信息提取规则}：
+
+每次收到ACK包时，发送方执行以下操作：
+\begin{equation}
+peer\_adv\_window\_mss \leftarrow \text{get\_advertised\_window}(ACK\_packet)
+\end{equation}
+
+该字段直接从ACK包头部的 advertised\_window 字段提取，表示对端当前可接收的MSS个数。\\
+
+\textbf{发送约束条件}：
+
+发送方在发送数据前，必须满足发送窗口约束（见公式\ref{eq:send_window_constraint}，3.3.2.1节）：
+
+其中 $bytes\_in\_flight$ 为已发送但未收到ACK的在途字节数，$chunk\_size$ 为本次准备发送的数据块大小，$peer\_adv\_window\_mss$ 为对端通告的接收窗口（单位：MSS个数）。\\
+
+\textbf{约束判定流程}：
+\begin{enumerate}
+    \item 计算 $peer\_bytes = peer\_adv\_window\_mss \times MSS$
+    \item 若 $peer\_bytes = 0$：进入零窗口探测（见3.4.3）
+    \item 若 $bytes\_in\_flight + chunk > peer\_bytes$：阻塞等待，直到收到ACK释放窗口空间
+    \item 否则：允许发送\\
+\end{enumerate}
+
+\textbf{窗口恢复检测}：
+
+发送方需检测窗口从0变为非0的情况（窗口恢复）：
+\begin{equation}
+\text{若 } old\_window = 0 \text{ 且 } new\_window > 0 \Rightarrow \text{唤醒阻塞的发送线程}
+\end{equation}
+
+具体实现：通过条件变量（send\_cond）的广播机制，唤醒所有因零窗口而阻塞的发送线程。
+
+\subsubsection{零窗口探测机制（RFC793 Sec 3.7）}
+
+当接收方通告窗口为0时，发送方必须暂停数据发送。为防止窗口更新ACK丢失导致的连接僵死，本项目实现了RFC793规定的零窗口探测机制。
+
+\textbf{触发条件}：
+\begin{equation}
+peer\_adv\_window\_mss = 0 \Rightarrow \text{激活零窗口状态}
+\end{equation}
+
+同时设置 $zero\_window \leftarrow 1$ 标志位。\\
+
+\textbf{探测包设计}（严格遵循RFC793）：
+
+探测包必须满足以下规范：
+
+\begin{enumerate}
+    \item \textbf{序列号}：使用 $seq = snd.nxt - 1$（重发最后一个已发送字节的序号）
+    \item \textbf{数据长度}：1字节（可以是任意数据，本项目使用NULL字节）
+    \item \textbf{不推进序号}：发送探测包后，$snd.nxt$ 保持不变（不消耗序号空间）
+    \item \textbf{不计入在途字节}：$bytes\_in\_flight$ 不增加\\
+\end{enumerate}
+
+\textbf{探测间隔}：
+
+本项目采用固定间隔策略（简化设计）：
+\begin{equation}
+T_{probe} = 200ms
+\end{equation}
+
+检查条件：
+\begin{equation}
+\text{若 } current\_time - last\_probe\_time \ge 200ms \Rightarrow \text{发送探测包}
+\end{equation}
+
+\vspace{1em}
+
+\textbf{阻塞与唤醒机制}：
+
+\begin{itemize}
+    \item \textbf{阻塞}：发送探测包后，发送线程通过 $pthread\_cond\_wait(send\_cond)$ 进入阻塞状态，释放CPU资源
+    \item \textbf{唤醒}：收到窗口恢复ACK后（$adv\_window > 0$），通过 $pthread\_cond\_broadcast(send\_cond)$ 唤醒所有等待线程\\
+\end{itemize}
+
+\textbf{状态恢复}：
+\begin{equation}
+\text{收到ACK且 } adv\_window > 0 \Rightarrow \begin{cases}
+zero\_window \leftarrow 0 \\
+\text{唤醒发送线程} \\
+\text{恢复正常数据传输}
+\end{cases}
+\end{equation}
+
+\vspace{1em}
+
+\textbf{边界保护}：
+
+为防止探测错误的序列号，增加边界检查：
+\begin{equation}
+\text{若 } snd.nxt \le ISS + 1 \text{（仅发送过SYN）} \Rightarrow \text{跳过探测}
+\end{equation}
+
+确保只有在实际发送过数据后才进行探测。
+
+\subsection{流量控制总体架构设计}
+
+流量控制机制通过发送端、接收端和应用层的协同工作实现端到端的速率调节。整体架构如图\ref{fig:flow_control_architecture}所示。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1.0\textwidth]{figures/flow_control_architecture.png}
+  \caption{流量控制总体架构（来源：plantUML自绘）}
+  \label{fig:flow_control_architecture}
+\end{figure}
+
+流量控制涉及三个层次的协同工作：
+
+\begin{enumerate}
+    \item \textbf{应用层}：通过 tju\_send 和 tju\_recv 产生数据流和消费数据，决定实际的数据生产/消费速率
+    \item \textbf{传输层（本项目实现）}：维护发送/接收缓冲区，实施流量控制策略，计算并通告接收窗口
+    \item \textbf{网络层}：提供不可靠的数据包传输服务，传递数据包和控制信息
+\end{enumerate}
+
+流量控制形成一个负反馈闭环系统，自适应调节发送速率：
+\begin{equation}
+\label{eq:flow_control_feedback_loop}
+\begin{aligned}
+&\text{应用层消费} \Rightarrow received\_len \downarrow \Rightarrow adv\_window \uparrow \\
+&\Rightarrow \text{发送速率} \uparrow \Rightarrow received\_len \uparrow \Rightarrow adv\_window \downarrow
+\end{aligned}
+\end{equation}
+
+该闭环确保：
+\begin{itemize}
+    \item \textbf{应用层快速消费}：接收缓冲区保持低占用 $\Rightarrow$ 通告大窗口 $\Rightarrow$ 高速传输
+    \item \textbf{应用层缓慢消费}：接收缓冲区逐渐填满 $\Rightarrow$ 通告小窗口 $\Rightarrow$ 降低速率
+    \item \textbf{应用层停止消费}：接收缓冲区满 $\Rightarrow$ 零窗口 $\Rightarrow$ 阻塞发送并启动探测
+\end{itemize}
+
+\newpage
+\section{拥塞控制的设计}
+
+\subsection{设计动机与目标}
+
+拥塞控制是TCP协议中防止网络过载、保证网络稳定性的核心机制\cite{jacobson1988congestion}。流量控制解决的是接收端处理能力的限制，而拥塞控制解决的是网络传输能力的限制。本项目的拥塞控制设计目标包括：
+
+\begin{enumerate}
+    \item \textbf{网络友好性}：探测可用带宽的同时，避免造成网络拥塞加剧
+    \item \textbf{公平性}：与其他TCP流公平共享网络资源
+    \item \textbf{高效性}：快速收敛到最优发送速率，充分利用可用带宽
+    \item \textbf{鲁棒性}：在丢包、延迟等网络异常情况下保持稳定
+    \item \textbf{可扩展性}：支持传统TCP Reno和现代CUBIC算法的灵活切换
+\end{enumerate}
+
+\subsection{核心状态变量}
+
+拥塞控制通过维护以下核心状态变量实现：
+
+\begin{longtable}{p{5cm}p{9cm}}
+\caption{拥塞控制状态变量}
+\label{tab:congestion_control_state} \\
+\toprule
+\textbf{变量名} & \textbf{变量含义} \\
+\midrule
+\endfirsthead
+
+\multicolumn{2}{c}{{\tablename\ \thetable{} -- 续前页}} \\
+\toprule
+\textbf{变量名} & \textbf{变量含义} \\
+\midrule
+\endhead
+
+\midrule
+\multicolumn{2}{r}{{续下页}} \\
+\endfoot
+
+\bottomrule
+\endlastfoot
+
+cwnd (Congestion Window) & 拥塞窗口，发送方可以发送但尚未收到ACK的最大数据量（MSS单位） \\
+ssthresh (Slow Start Threshold) & 慢启动阈值，区分慢启动和拥塞避免阶段的临界值（MSS单位） \\
+bytes\_in\_flight & 当前在途字节数，已发送但未确认的数据量（字节单位） \\
+dup\_ack\_count & 重复ACK计数器，用于检测丢包并触发快速重传 \\
+\end{longtable}
+
+\textbf{有效发送窗口}的计算综合考虑拥塞控制和流量控制：
+\begin{equation}
+\label{eq:effective_window}
+effective\_window = \min(cwnd \times MSS, \, peer\_adv\_window\_mss \times MSS)
+\end{equation}
+
+发送条件约束：
+\begin{equation}
+bytes\_in\_flight + chunk\_size \le effective\_window
+\end{equation}
+
+\subsection{拥塞控制算法设计}
+
+本项目设计了支持TCP Reno和CUBIC\cite{rfc8312,ha2008cubic}两种拥塞控制算法，并集成HyStart慢启动优化\cite{ha2011hystart}。两种算法共享相同的状态机框架，在慢启动、拥塞避免和快速恢复三个阶段采用不同的窗口增长策略。
+
+\subsubsection{慢启动阶段}
+
+\textbf{设计目标}：连接建立初期，快速探测网络可用带宽。
+
+\textbf{初始化}：
+\begin{equation}
+\label{eq:slowstart_init}
+\begin{aligned}
+&cwnd \leftarrow 10 \times MSS \quad \text{（初始拥塞窗口，RFC 6928\cite{rfc6928}建议值）} \\
+&ssthresh \leftarrow 5000 \times MSS \quad \text{（初始慢启动阈值，任务要求）}
+\end{aligned}
+\end{equation}
+
+\vspace{1em}
+
+\textbf{TCP Reno增长规则}（每收到一个新ACK）：
+\begin{equation}
+\label{eq:slowstart_growth}
+cwnd \leftarrow cwnd + MSS
+\end{equation}
+
+这意味着每个RTT内，$cwnd$约增长一倍（指数增长）。CUBIC在慢启动阶段与TCP Reno采用相同的增长策略。
+
+\vspace{1em}
+
+\textbf{HyStart慢启动优化}：为避免过度丢包，本项目实现HyStart算法，通过两种机制动态检测拥塞迹象：
+
+\textbf{（1）ACK Train检测}：接近带宽上限时，ACK包间隔显著增大。检测条件为：
+\begin{equation}
+\label{eq:hystart_ack_train}
+\Delta t_{ack} = t_{ack}^{(i)} - t_{ack}^{(i-1)} > \Delta t_{threshold}
+\end{equation}
+其中$\Delta t_{threshold} = 2ms$。若ACK间隔突然增大，判定为拥塞迹象。
+
+\textbf{（2）延迟增长检测}：接近带宽上限时，排队延迟增加导致RTT显著增长。检测条件为：
+\begin{equation}
+\label{eq:hystart_delay}
+\begin{aligned}
+&RTT_{min} \ge 4ms \quad \text{（避免误判）} \\
+&\text{且 } RTT_{current} > RTT_{min} + \frac{RTT_{min}}{8}
+\end{aligned}
+\end{equation}
+若RTT增长超过12.5\%，触发退出慢启动。
+
+\vspace{1em}
+
+\textbf{退出慢启动}：满足以下任一条件时退出慢启动，进入拥塞避免阶段：
+\begin{itemize}
+    \item $cwnd \ge ssthresh$（传统条件）
+    \item HyStart检测到拥塞迹象（优化条件）
+    \item 检测到丢包（紧急条件）
+\end{itemize}
+
+HyStart退出时执行：
+\begin{equation}
+\label{eq:hystart_exit}
+ssthresh \leftarrow cwnd
+\end{equation}
+
+\subsubsection{拥塞避免阶段}
+
+\textbf{设计目标}：在接近网络容量时，谨慎地增长$cwnd$，避免过度拥塞。
+
+\textbf{触发条件}：
+\begin{equation}
+cwnd \ge ssthresh
+\end{equation}
+
+\textbf{TCP Reno线性增长}（Additive Increase）：
+\begin{equation}
+\label{eq:congestion_avoidance}
+cwnd \leftarrow cwnd + \frac{MSS \times MSS}{cwnd}
+\end{equation}
+这保证了每个RTT内$cwnd$增加约1个MSS（线性增长）。
+
+\vspace{1em}
+
+\textbf{CUBIC立方函数增长}：CUBIC采用基于时间的窗口增长函数，而非基于ACK计数：
+\begin{equation}
+\label{eq:cubic_function}
+W_{cubic}(t) = C \times (t - K)^3 + W_{max}
+\end{equation}
+
+其中：
+\begin{itemize}
+    \item $t$：自上次丢包以来的经过时间（秒）
+    \item $K$：函数拐点，即达到$W_{max}$所需时间
+    \item $W_{max}$：丢包前的窗口大小
+    \item $C$：CUBIC缩放常数，默认为0.4
+\end{itemize}
+
+拐点$K$的计算：
+\begin{equation}
+\label{eq:cubic_k}
+K = \sqrt[3]{\frac{W_{max} \times (1 - \beta)}{C}}
+\end{equation}
+其中$\beta = 0.7$为CUBIC的乘性减小因子。
+
+\vspace{1em}
+
+\textbf{CUBIC的TCP友好性保证}：为确保与传统TCP Reno公平共享带宽，CUBIC维护一个TCP友好窗口$W_{tcp}$：
+\begin{equation}
+\label{eq:cubic_tcp_friendly}
+W_{tcp}(t) = W_{max} \times (1 - \beta) + \frac{3 \times \beta}{2 - \beta} \times \frac{t}{RTT}
+\end{equation}
+
+最终使用的窗口为两者中的较大值：
+\begin{equation}
+\label{eq:cubic_final}
+cwnd = \max(W_{cubic}(t), \, W_{tcp}(t))
+\end{equation}
+
+\vspace{1em}
+
+\textbf{CUBIC的快速收敛}：当检测到新流竞争时，CUBIC实施快速收敛策略：
+\begin{equation}
+\label{eq:cubic_fast_convergence}
+W_{max} \leftarrow 
+\begin{cases}
+cwnd & \text{如果 } W_{max}^{last} > cwnd \\
+cwnd \times \frac{2 - \beta}{2} & \text{如果 } W_{max}^{last} \le cwnd
+\end{cases}
+\end{equation}
+这允许新流更快地获得公平份额。
+
+\subsubsection{快速恢复与丢包响应}
+
+\textbf{快速重传触发条件}：
+\begin{equation}
+dup\_ack\_count \ge 3
+\end{equation}
+
+\textbf{TCP Reno快速恢复}（Multiplicative Decrease）：
+\begin{equation}
+\label{eq:fast_recovery}
+\begin{aligned}
+ssthresh &\leftarrow \max\left(\frac{cwnd}{2}, 2 \times MSS\right) \\
+cwnd &\leftarrow ssthresh + 3 \times MSS
+\end{aligned}
+\end{equation}
+
+恢复阶段：
+\begin{itemize}
+    \item 每收到一个重复ACK：$cwnd \leftarrow cwnd + MSS$（临时膨胀窗口）
+    \item 收到新ACK：$cwnd \leftarrow ssthresh$，退出快速恢复，进入拥塞避免
+\end{itemize}
+
+\vspace{1em}
+
+\textbf{CUBIC丢包响应}：
+\begin{equation}
+\label{eq:cubic_loss}
+\begin{aligned}
+W_{max} &\leftarrow cwnd \\
+cwnd &\leftarrow cwnd \times \beta \\
+ssthresh &\leftarrow cwnd
+\end{aligned}
+\end{equation}
+
+与TCP Reno的$\beta=0.5$相比，CUBIC使用$\beta=0.7$，减小幅度更小，有利于快速恢复。
+
+\vspace{1em}
+
+\textbf{超时重传处理}（严重拥塞信号）：
+\begin{equation}
+\label{eq:timeout_recovery}
+\begin{aligned}
+ssthresh &\leftarrow \max\left(\frac{cwnd}{2}, 2 \times MSS\right) \\
+cwnd &\leftarrow 1 \times MSS
+\end{aligned}
+\end{equation}
+
+超时被视为严重拥塞信号，$cwnd$重置为初始值，重新进入慢启动阶段。TCP Reno和CUBIC在超时处理上采用相同策略。
+
+\newpage
+\subsection{拥塞控制状态机}
+
+完整的拥塞控制可以用状态机表示，如图\ref{fig:congestion_control_fsm}所示。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1\textwidth]{figures/congestion_control_fsm.png}
+  \caption{拥塞控制状态机（来源：plantUML自绘）}
+  \label{fig:congestion_control_fsm}
+\end{figure}
+
+状态转换规则：
+\begin{itemize}
+    \item \textbf{SLOW\_START $\rightarrow$ CONGESTION\_AVOIDANCE}：$cwnd \ge ssthresh$ 或 HyStart触发
+    \item \textbf{CONGESTION\_AVOIDANCE $\rightarrow$ FAST\_RECOVERY}：收到3个重复ACK
+    \item \textbf{FAST\_RECOVERY $\rightarrow$ CONGESTION\_AVOIDANCE}：收到新ACK
+    \item \textbf{任意状态 $\rightarrow$ SLOW\_START}：RTO超时
+\end{itemize}
+
+\newpage
+\chapter{协议实现}
+
+本章详细描述TCP协议各功能模块的具体实现，与第二章的协议设计对应。
+
+\section{连接管理的实现}
+
+连接管理实现TCP的三次握手和四次挥手，包括主动连接、被动接受、主动关闭和被动关闭四个核心流程。
+
+\subsection{主动连接实现（tju\_connect）}
+
+客户端主动发起连接，实现三次握手的第一步和第三步。
+
+\begin{algorithm}[H]
+\caption{tju\_connect: 主动建立连接}
+\SetKwInOut{Input}{输入}
+\SetKwInOut{Output}{输出}
+\Input{目标地址 $(ip_{dst}, port_{dst})$}
+\Output{0表示成功，-1表示失败}
+
+
+\tcp{阶段1: 初始化连接状态}
+分配本地临时端口 $port_{local}$\;
+$state \leftarrow SYN\_SENT$\;
+$ISN_{client} \leftarrow$ 生成初始序列号\;
+$client\_nextseq \leftarrow ISN_{client} + 1$\;
+
+\tcp{阶段2: 发送SYN并登记重传}
+构造 $SYN\_packet(seq=ISN_{client}, flags=SYN)$\;
+sendToLayer3(SYN\_packet)\;
+add\_retransmission\_timer(SYN\_packet, RTO)\;
+注册到 established\_socks 哈希表\;
+
+\tcp{阶段3: 阻塞等待连接建立}
+\For{$retry \leftarrow 0$ \KwTo $MAX\_RETRIES-1$}{
+    pthread\_cond\_timedwait(wait\_cond, 超时1秒)\;
+    \If{$state == ESTABLISHED$}{
+        \Return 0 \tcp{握手成功}
+    }
+}
+\Return -1 \tcp{超时失败}
+\end{algorithm}
+\newpage
+\subsection{被动接受实现（tju\_listen与tju\_accept）}
+
+服务端被动接受连接，涉及监听队列管理和连接派生。
+
+\begin{algorithm}[H]
+\caption{被动握手流程：SYN处理与连接派生}
+\SetKwInOut{Input}{输入}
+\Input{监听socket $sock_{listen}$}
+\BlankLine
+
+\tcp{tju\_listen: 初始化监听队列}
+$sock_{listen}.state \leftarrow LISTEN$\;
+初始化 accept\_queue(front=0, rear=0, count=0)\;
+初始化 queue\_lock 和 queue\_cond\;
+
+\tcp{tju\_handle\_packet: 收到SYN时派生新连接}
+\If{$sock_{listen}.state == LISTEN$ \textbf{且} 收到SYN}{
+    创建新socket $sock_{new}$\;
+    $sock_{new}.state \leftarrow SYN\_RECV$\;
+    $ISN_{server} \leftarrow$ 生成服务端初始序列号\;
+    $sock_{new}.server\_nextseq \leftarrow ISN_{server} + 1$\;
+    $sock_{new}.rcv\_nxt \leftarrow seq_{client} + 1$\;
+    
+    \tcp{发送SYN+ACK}
+    构造 $SYN\_ACK(seq=ISN_{server}, ack=seq_{client}+1, flags=SYN|ACK)$\;
+    sendToLayer3(SYN\_ACK)\;
+    add\_retransmission\_timer(SYN\_ACK, RTO)\;
+    
+    \tcp{入队accept队列}
+    pthread\_mutex\_lock(\&accept\_queue.lock)\;
+    \If{accept\_queue.count < MAX\_CONN\_QUEUE}{
+        accept\_queue.connections[rear] $\leftarrow sock_{new}$\;
+        rear $\leftarrow$ (rear + 1) \% MAX\_CONN\_QUEUE\;
+        count++\;
+    }
+    pthread\_mutex\_unlock(\&accept\_queue.lock)\;
+}
+
+\tcp{tju\_accept: 从队列取出ESTABLISHED连接}
+    ...
+\Return $sock_{conn}$\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{状态转换}：$LISTEN \xrightarrow{收到SYN} SYN\_RECV \xrightarrow{收到ACK} ESTABLISHED$
+    \item \textbf{唤醒机制}：tju\_handle\_packet收到第三次握手的ACK后，通过queue\_cond唤醒tju\_accept
+\end{itemize}
+
+\subsection{主动关闭实现（tju\_close）}
+
+主动发起四次挥手，实现优雅关闭。
+
+\begin{algorithm}[H]
+\caption{tju\_close: 主动关闭连接}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$}
+\BlankLine
+
+\tcp{根据当前状态执行不同关闭流程}
+\uIf{$state == ESTABLISHED$}{
+    $state \leftarrow FIN\_WAIT\_1$\;
+    构造 $FIN(seq=nextseq, flags=FIN)$\;
+    sendToLayer3(FIN)\;
+    \If{不存在重传定时器}{
+        add\_retransmission\_timer(FIN, RTO)\;
+    }
+    $nextseq \leftarrow nextseq + 1$ \tcp{FIN消耗序号}
+    
+    \tcp{阻塞等待关闭完成}
+    \While{$state \neq CLOSED$ \textbf{且} $retry < MAX\_RETRIES$}{
+        pthread\_cond\_timedwait(wait\_cond, 超时1秒)\;
+        $retry++$\;
+    }
+}
+\uElseIf{$state == CLOSE\_WAIT$}{
+    $state \leftarrow LAST\_ACK$\;
+    构造并发送 $FIN(seq=nextseq, flags=FIN)$\;
+    add\_retransmission\_timer(FIN, RTO)\;
+    $nextseq \leftarrow nextseq + 1$\;
+}
+\Else{
+    直接释放资源\;
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{FIN序号管理}：FIN包消耗一个序列号
+    \item \textbf{重传避免}：检查是否已存在重传定时器，避免重复登记
+    \item \textbf{两种路径}：主动关闭(ESTABLISHED→FIN\_WAIT\_1)和被动关闭后的主动关闭(CLOSE\_WAIT→LAST\_ACK)
+    \item \textbf{资源释放}：在CLOSED状态释放所有缓冲区、定时器和队列
+\end{itemize}
+
+\subsection{状态机分发与被动关闭}
+
+\begin{algorithm}[H]
+\caption{被动关闭流程}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 接收到的packet}
+\BlankLine
+
+\SetKwFunction{Proc}{processFinPacket}
+\SetKwProg{Fn}{Function}{:}{end}
+
+\Fn{\Proc{$sock$, $packet$}}{
+    \If{$packet.flags \& FIN$}{
+        \Switch{$sock.state$}{
+            \Case{ESTABLISHED}{
+                $sock.state \leftarrow CLOSE\_WAIT$\;
+                \tcp{进入半关闭状态}
+            }
+            \Case{FIN\_WAIT\_1}{
+                $sock.state \leftarrow CLOSING$\;
+                \tcp{同时关闭场景}
+            }
+            \Case{FIN\_WAIT\_2}{
+                $sock.state \leftarrow TIME\_WAIT$\;
+                \tcp{准备完全关闭}
+            }
+        }
+        updateRcvNxt($sock$) && sendAck($sock$)\;
+
+        \If{$sock.state == TIME\_WAIT$}{
+            startTimeWaitTimer($sock$)\;
+        }
+        \If{$sock.state == CLOSE\_WAIT$}{
+            notifyAppLayer($sock$)\;
+        }
+    }
+}
+\end{algorithm}
+
+\textbf{状态转换总结}：
+\begin{itemize}
+    \item \textbf{被动关闭}：$ESTABLISHED \xrightarrow{收FIN} CLOSE\_WAIT \xrightarrow{发FIN} LAST\_ACK \xrightarrow{收ACK} CLOSED$
+    \item \textbf{同时关闭}：$FIN\_WAIT\_1 \xrightarrow{收FIN} CLOSING \xrightarrow{收ACK} CLOSED$
+    \item \textbf{主动关闭}：$ESTABLISHED \xrightarrow{发FIN} FIN\_WAIT\_1 \xrightarrow{收ACK} FIN\_WAIT\_2 \xrightarrow{收FIN} TIME\_WAIT \xrightarrow{2MSL} CLOSED$
+\end{itemize}
+
+\newpage
+\section{可靠传输的实现}
+
+可靠传输实现数据的可靠投递，包括发送端滑动窗口、接收端缓冲区、重传机制和RTT估计。
+
+\subsection{发送端实现：滑动窗口与重传}
+
+\subsubsection{数据分片与发送队列}
+
+\begin{algorithm}[H]
+\caption{tju\_send: 数据发送与窗口管理}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 数据缓冲区 $buf$, 长度 $len$}
+\BlankLine
+
+\tcp{按MSS分片发送}
+\For{每个分片 $chunk$ of size $\min(MSS, remaining)$}{
+    \tcp{流量控制：等待窗口可用}
+    \While{$bytes\_in\_flight + chunk\_size > peer\_adv\_window \times MSS$}{
+        等待或执行零窗口探测(算法\ref{alg:zero_window_probe})\;
+    }
+    
+    \tcp{构造并发送数据包}
+    构造 $DATA\_pkt(seq=client\_nextseq, data=chunk, checksum)$\;
+    sendToLayer3(DATA\_pkt)\;
+    
+    \tcp{登记发送队列（send\_lock保护）}
+    创建 send\_seg(seq, len, send\_time, pkt副本)\;
+    插入 snd\_head 队列\;
+    $bytes\_in\_flight \leftarrow bytes\_in\_flight + chunk\_size$\;
+    
+    add\_retransmission\_timer(DATA\_pkt, RTO)\;
+    $client\_nextseq \leftarrow client\_nextseq + chunk\_size$\;
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{线程安全}：send\_lock保护snd\_head队列和bytes\_in\_flight
+    \item \textbf{窗口控制}：实时检查对端通告窗口，动态调整发送速率
+    \item \textbf{包副本}：保存原始包用于重传，避免重新构造
+    \item \textbf{RTT采样}：记录send\_time用于后续RTT计算
+\end{itemize}
+
+\subsubsection{ACK处理与窗口滑动}
+
+\subsubsection{ACK处理与窗口滑动}
+
+\begin{algorithm}[H]
+\caption{ACK处理：窗口滑动与重传释放}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, ACK包}
+\BlankLine
+
+提取 $ack\_num$ 和 $peer\_adv\_window\_mss$\;
+
+\tcp{累积ACK：释放已确认段（send\_lock保护）}
+\For{snd\_head队列中每个段 $seg$}{
+    \If{$seg.seq + seg.len \le ack\_num$}{
+        \If{$seg$ 未重传}{
+            采样RTT并更新RTO (算法\ref{alg:rtt_update})\;
+        }
+        删除重传定时器、释放seg、更新 $bytes\_in\_flight$\;
+    }
+    \Else{
+        \textbf{break} \tcp{后续段未确认}
+    }
+}
+
+\tcp{快速重传：3个重复ACK触发}
+\eIf{$ack\_num == last\_acked$ \textbf{且} $++dup\_ack\_count \ge 3$}{
+    重传 snd\_head（若无定时器则添加）\;
+}{
+    $last\_acked \leftarrow ack\_num$, $dup\_ack\_count \leftarrow 0$\;
+}
+
+\tcp{零窗口恢复：唤醒阻塞的发送线程}
+\If{窗口从0恢复为非0}{
+    pthread\_cond\_broadcast(\&send\_cond)\;
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{累积确认}：释放所有$end\_seq \le ack$的段，更新bytes\_in\_flight
+    \item \textbf{RTT采样}：仅对未重传的段采样RTT，避免重传歧义
+    \item \textbf{快速重传}：3个重复ACK触发，避免等待RTO超时
+    \item \textbf{窗口恢复}：零窗口恢复时唤醒阻塞的发送线程
+\end{itemize}
+
+\subsection{接收端实现：按序投递与OFO处理}
+
+\subsubsection{数据接收与乱序缓存}
+
+\begin{algorithm}[H]
+\caption{数据接收与OFO树处理}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, DATA包}
+\BlankLine
+
+提取 $seq$, $data\_len$, $data$；校验checksum\;
+
+\tcp{缓冲区空间检查（ofo\_lock保护）}
+\If{$received\_len + recv\_ofo\_bytes + data\_len > TCP\_RECVWN\_SIZE$}{
+    丢弃包并回复 ACK(ack=rcv\_nxt, adv\_window=0)\;
+    \Return\;
+}
+
+\tcp{情况1: 按序到达 (seq == rcv\_nxt)}
+\If{$seq == rcv\_nxt$}{
+    投递到 received\_buf，更新 $rcv\_nxt$\;
+    
+    \tcp{级联排空OFO树（ofo\_lock保护）}
+    \While{OFO树最小节点.seq == rcv\_nxt}{
+        投递到 received\_buf，更新 $rcv\_nxt$ 和 $recv\_ofo\_bytes$\;
+        删除该节点\;
+    }
+    pthread\_cond\_signal(\&wait\_cond) \tcp{唤醒应用层}
+}
+\tcp{情况2: 乱序到达 (seq > rcv\_nxt)}
+\ElseIf{$seq > rcv\_nxt$}{
+    插入OFO红黑树，更新 $recv\_ofo\_bytes$\;
+}
+\tcp{情况3: 重复包 (seq < rcv\_nxt)}
+\Else{
+    丢弃包\;
+}
+
+\tcp{响应ACK，通告可用窗口}
+发送 ACK(ack=rcv\_nxt, adv\_window=公式\ref{eq:recv_window_calc})\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{三种情况}：按序(直接投递+排空OFO)、乱序(插入OFO树)、重复(丢弃)
+    \item \textbf{空间保护}：检查$received\_len + recv\_ofo\_bytes$，防止缓冲区溢出
+    \item \textbf{级联投递}：按序段到达后，尝试批量排空OFO树中的连续段
+    \item \textbf{窗口计算}：实时计算可用空间并通告给发送方
+\end{itemize}
+
+\subsubsection{OFO红黑树实现要点}
+
+OFO红黑树的核心操作（详细设计见3.3.3节）：
+
+\begin{itemize}
+    \item \textbf{插入}：以seq为键值，BST查找$O(\log n)$，插入后旋转修复
+    \item \textbf{合并}：检查前驱后继，若连续或重叠则合并为一个节点，使用realloc扩展数据
+    \item \textbf{排空}：从最小节点开始，若$min.seq == rcv\_nxt$则投递，否则停止
+    \item \textbf{删除}：标准红黑树删除，维护父指针和颜色性质
+    \item \textbf{计数维护}：所有操作同步更新recv\_ofo\_bytes
+\end{itemize}
+
+\subsection{重传机制实现}
+
+\subsubsection{重传定时器管理}
+
+\begin{algorithm}[H]
+\caption{重传定时器扫描与超时处理}
+\SetKwInOut{Input}{输入}
+\Input{全局定时器队列}
+\BlankLine
+
+\tcp{重传线程主循环（每10ms扫描一次）}
+\While{true}{
+    \For{每个socket的重传队列（queue\_lock保护）}{
+        \For{每个定时器 $timer$}{
+            \If{$elapsed \ge timer.timeout$}{
+                \eIf{$timer.retries < MAX\_RETRIES$}{
+                    sendToLayer3(timer.pkt)\;
+                    $timer.timeout \leftarrow \min(timer.timeout \times 2, 10s)$ \tcp{指数退避}
+                    $timer.retries++$\;
+                }{
+                    关闭连接并释放资源 \tcp{8次重传失败}
+                }
+            }
+        }
+    }
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{全局扫描}：单独线程定期扫描所有socket的重传队列
+    \item \textbf{指数退避}：每次重传后RTO加倍，避免网络拥塞加剧
+    \item \textbf{最大重传}：8次重传失败后关闭连接
+    \item \textbf{线程安全}：queue\_lock保护重传队列
+\end{itemize}
+
+\subsubsection{RTT估计与RTO计算}
+
+\begin{algorithm}[H]
+\caption{RFC 6298 RTT估计与RTO更新}
+\label{alg:rtt_update}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, RTT样本 $R$ (微秒)}
+\BlankLine
+
+\tcp{更新SRTT和RTTVAR（$\alpha=1/8, \beta=1/4$）}
+\eIf{首次样本}{
+    $srtt \leftarrow R$, $rttvar \leftarrow R/2$\;
+}{
+    $rttvar \leftarrow (1-\beta) \cdot rttvar + \beta \cdot |srtt - R|$\;
+    $srtt \leftarrow (1-\alpha) \cdot srtt + \alpha \cdot R$\;
+}
+
+\tcp{计算RTO并限制边界}
+$rto \leftarrow srtt + \max(10ms, 4 \times rttvar)$\;
+$rto \leftarrow \max(200ms, \min(rto, 10s))$\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{平滑处理}：SRTT平滑RTT波动，RTTVAR反映RTT方差
+    \item \textbf{保守估计}：RTO = SRTT + 4×RTTVAR，留足余量
+    \item \textbf{边界保护}：最小200ms避免虚假重传，最大10秒防止无限等待
+    \item \textbf{重传歧义}：仅对未重传的包采样RTT（Karn算法）
+\end{itemize}
+
+\newpage
+\section{流量控制的实现}
+
+流量控制实现接收端窗口通告、发送端窗口调整和零窗口探测三个功能。
+
+\subsection{接收端窗口计算与通告}
+
+接收端根据缓冲区使用情况动态计算可用窗口，通过ACK通告给发送方。
+
+\begin{algorithm}[H]
+\caption{接收端窗口计算}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$}
+
+$total\_used \leftarrow received\_len + recv\_ofo\_bytes$\;
+$free\_space \leftarrow TCP\_RECVWN\_SIZE - total\_used$\;
+
+$adv\_window\_mss \leftarrow \lfloor free\_space / MSS \rfloor$\;
+\If{$free\_space > 0$ \textbf{且} $adv\_window\_mss == 0$}{
+    $adv\_window\_mss \leftarrow 1$ \tcp{避免死锁}
+}
+\Return $adv\_window\_mss$\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{双重计数}：同时考虑按序缓冲区和乱序缓冲区
+    \item \textbf{实时更新}：每次接收数据和应用层读取数据时都重新计算
+\end{itemize}
+
+\subsection{发送端窗口调整}
+
+\begin{algorithm}[H]
+\caption{发送端窗口检查与阻塞}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 待发送数据大小 $chunk\_size$}
+
+$available \leftarrow peer\_adv\_window\_mss \times MSS - bytes\_in\_flight$\;
+
+\eIf{$chunk\_size \le available$}{
+    \Return true \tcp{窗口足够}
+}{
+    \eIf{$peer\_adv\_window\_mss == 0$}{
+        启动零窗口探测 (算法\ref{alg:zero_window_probe})\;
+        pthread\_cond\_wait(\&send\_cond, \&send\_lock) \tcp{阻塞等待}
+    }{
+        usleep(1ms) \tcp{短暂等待}
+    }
+    \Return false\;
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{动态约束}：$bytes\_in\_flight + chunk \le peer\_adv\_window \times MSS$
+    \item \textbf{渐进式等待}：窗口不足但非零时，短暂等待后重试
+\end{itemize}
+
+\subsection{零窗口探测实现}
+
+\begin{algorithm}[H]
+\caption{零窗口探测机制}
+\label{alg:zero_window_probe}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$}
+\BlankLine
+
+\tcp{前置检查}
+\If{窗口已恢复 \textbf{或} 探测间隔$<$200ms \textbf{或} 无数据可探测}{
+    \Return\;
+}
+
+\tcp{构造并发送探测包（send\_lock保护）}
+$probe\_seq \leftarrow client\_nextseq - 1$ \tcp{RFC 793: 使用snd.nxt-1}
+构造 $PROBE(seq=probe\_seq, data=0, len=1)$\;
+sendToLayer3(PROBE)\;
+add\_retransmission\_timer(PROBE, RTO)\;
+更新 $last\_probe\_time$ 和 $zero\_window$ 标志\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{探测间隔}：使用单个NULL字节(0),200ms间隔，避免过度探测
+    \item \textbf{边界保护}：确保实际发送过数据后才探测
+\end{itemize}
+
+\subsection{窗口更新检测与唤醒}
+
+接收端检测窗口恢复，主动唤醒阻塞的发送线程。
+
+\begin{algorithm}[H]
+\caption{窗口恢复检测}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 新计算的 $new\_adv\_window$}
+\BlankLine
+
+\If{$peer\_adv\_window\_mss == 0$ \textbf{且} $new\_adv\_window > 0$}{
+    pthread\_cond\_broadcast(\&send\_cond) \tcp{唤醒阻塞的发送线程}
+    $zero\_window \leftarrow 0$\;
+}
+$peer\_adv\_window\_mss \leftarrow new\_adv\_window$\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{精确检测}：仅在从0恢复时唤醒，避免不必要的唤醒
+    \item \textbf{广播唤醒}：使用pthread\_cond\_broadcast，支持多线程发送
+    \item \textbf{状态同步}：清除zero\_window标志
+\end{itemize}
+
+\newpage
+\section{拥塞控制的实现}
+
+拥塞控制通过动态调整发送窗口cwnd防止网络过载。本实现支持TCP Reno和CUBIC两种算法，通过编译开关选择。核心集成点包括：发送前cwnd检查、ACK时cwnd更新、丢包时cwnd降低、HyStart慢启动优化。
+
+\subsection{发送端cwnd约束集成}
+
+在数据发送前，除了流量控制的接收窗口约束，还需检查拥塞窗口cwnd。
+
+\begin{algorithm}[H]
+\caption{发送窗口计算（流量控制+拥塞控制）}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 待发送数据大小 $chunk\_size$}
+
+\tcp{计算有效发送窗口}
+$rwnd \leftarrow peer\_adv\_window\_mss \times MSS$ \tcp{流量控制窗口}
+
+\eIf{CUBIC已启用}{
+    $cwnd\_bytes \leftarrow sock.cwnd \times MSS$ \tcp{拥塞窗口}
+    $effective\_window \leftarrow \min(rwnd, cwnd\_bytes)$\;
+}{
+    $effective\_window \leftarrow rwnd$ \tcp{仅流量控制}
+}
+
+$available \leftarrow effective\_window - bytes\_in\_flight$\;
+\Return $chunk\_size \le available$\;
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{双重约束}：发送窗口取流量控制窗口和拥塞窗口的最小值
+    \item \textbf{模块化设计}：CUBIC未启用时退化为纯流量控制
+\end{itemize}
+
+\subsection{ACK处理时cwnd更新}
+
+收到ACK时，根据当前拥塞控制状态更新cwnd。
+
+\begin{algorithm}[H]
+\caption{CUBIC拥塞窗口更新}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, ACK确认的字节数 $acked\_bytes$, 当前RTT $rtt$}
+
+\tcp{慢启动阶段}
+\If{$cwnd < ssthresh$}{
+    \tcp{HyStart检测：是否应退出慢启动}
+    \If{hystart\_should\_exit($sock$, $rtt$)}{
+        $ssthresh \leftarrow cwnd$\;
+        进入拥塞避免阶段\;
+    }
+    \Else{
+        $cwnd \leftarrow cwnd + acked\_mss$ \tcp{指数增长}
+    }
+}
+\tcp{拥塞避免阶段}
+\Else{
+    \eIf{使用CUBIC算法}{
+        $t \leftarrow$ 当前时刻 - cubic.epoch\_start\;
+        $W_{target} \leftarrow C \times (t - K)^3 + W_{max}$ \tcp{立方函数}
+        $W_{tcp} \leftarrow W_{max} \times (1-\beta) + 3\beta/(2-\beta) \times t/RTT$ \tcp{TCP友好}
+        $cwnd \leftarrow \max(W_{target}, W_{tcp})$\;
+    }{
+        $cwnd \leftarrow cwnd + MSS^2 / cwnd$ \tcp{TCP Reno线性增长}
+    }
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{慢启动}：cwnd指数增长，HyStart检测提前退出
+    \item \textbf{拥塞避免}：CUBIC立方增长或Reno线性增长
+    \item \textbf{TCP友好性}：CUBIC保证不低于标准TCP吞吐量
+\end{itemize}
+
+\subsection{丢包响应与cwnd调整}
+
+检测到丢包时（快速重传或超时），降低cwnd并调整ssthresh。
+
+\begin{algorithm}[H]
+\caption{丢包时的拥塞响应}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 丢包类型 $loss\_type$}
+
+\tcp{快速重传：3个重复ACK}
+\If{$loss\_type == FAST\_RETRANSMIT$}{
+    \eIf{使用CUBIC算法}{
+        \tcp{CUBIC快速收敛}
+        \If{$cwnd < last\_max\_cwnd$}{
+            $last\_max\_cwnd \leftarrow cwnd \times (2-\beta)/2$ \tcp{快速收敛}
+        }
+        \Else{
+            $last\_max\_cwnd \leftarrow cwnd$\;
+        }
+        $cwnd \leftarrow cwnd \times \beta$ \tcp{β=0.7}
+        $ssthresh \leftarrow cwnd$\;
+        重新计算 $K \leftarrow \sqrt[3]{(last\_max\_cwnd - cwnd)/C}$\;
+    }{
+        $ssthresh \leftarrow \max(cwnd/2, 2 \times MSS)$ \tcp{TCP Reno}
+        $cwnd \leftarrow ssthresh + 3 \times MSS$\;
+    }
+}
+\tcp{超时重传：RTO超时}
+\ElseIf{$loss\_type == TIMEOUT$}{
+    $ssthresh \leftarrow \max(cwnd/2, 2 \times MSS)$\;
+    $cwnd \leftarrow MSS$ \tcp{重回慢启动}
+    重置CUBIC状态: epoch\_start, last\_max\_cwnd\;
+}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{快速重传}：CUBIC乘以0.7（更激进），Reno减半
+    \item \textbf{超时重传}：cwnd重置为1 MSS，重新慢启动
+    \item \textbf{快速收敛}：CUBIC在重复丢包时加速收敛到稳定窗口
+\end{itemize}
+
+\subsection{HyStart慢启动优化}
+
+HyStart在慢启动阶段检测网络拥塞早期信号，提前退出避免大量丢包。
+
+\begin{algorithm}[H]
+\caption{HyStart退出检测}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 当前RTT样本 $rtt$}
+\Output{是否应退出慢启动}
+
+\tcp{更新RTT统计}
+\If{新的慢启动轮次开始}{
+    $delay\_min \leftarrow \infty$, $round\_start \leftarrow$ 当前时刻\;
+    $end\_seq \leftarrow$ 当前发送序号\;
+}
+$delay\_min \leftarrow \min(delay\_min, rtt)$\;
+
+\tcp{检测1: ACK Train（ACK间隔异常）}
+$ack\_spacing \leftarrow$ 当前ACK时间 - 上次ACK时间\;
+\If{$ack\_spacing > HYSTART\_ACK\_DELTA$ \tcp{> 2ms}}{
+    \Return true \tcp{检测到ACK间隔过大}
+}
+
+\tcp{检测2: Delay Increase（RTT增长）}
+\If{$rtt - delay\_min > delay\_min / 8$ \tcp{增长12.5\%}}{
+    \Return true \tcp{检测到RTT显著增长}
+}
+
+\Return false \tcp{继续慢启动}
+\end{algorithm}
+
+\textbf{关键实现概括}：
+\begin{itemize}
+    \item \textbf{ACK Train检测}：ACK间隔超过2ms表明网络排队延迟增加
+    \item \textbf{延迟增长检测}：RTT增长超过12.5\%表明接近拥塞
+    \item \textbf{提前退出}：避免大量丢包，平滑过渡到拥塞避免
+\end{itemize}
+
+\subsection{拥塞控制状态转换机制}
+
+拥塞控制维护三个核心状态：慢启动（SLOW\_START）、拥塞避免（CONG\_AVOID）、快速恢复（FAST\_RECOVERY）。状态转换由网络事件驱动，协调算法4.7-4.10的执行。
+
+\begin{algorithm}[H]
+\caption{拥塞控制状态机}
+\SetKwInOut{Input}{输入}
+\Input{socket $sock$, 事件 $event$}
+
+\SetKwFunction{Proc}{processCongestionEvent}
+\SetKwProg{Fn}{Function}{:}{end}
+
+\Fn{\Proc{$sock$, $event$}}{
+    \Switch{$event$}{
+        \Case{收到新ACK}{
+            \Switch{$sock.cong\_state$}{
+                \Case{SLOW\_START}{
+                    $cwnd \leftarrow cwnd + acked\_bytes$ \tcp{算法4.8}
+                    \If{$cwnd \ge ssthresh$ \textbf{或} HyStart检测到拥塞 \tcp{算法4.10}}{
+                        $sock.cong\_state \leftarrow$ CONG\_AVOID\;
+                    }
+                }
+                \Case{CONG\_AVOID}{
+                    按CUBIC或Reno更新cwnd \tcp{算法4.8}
+                }
+                \Case{FAST\_RECOVERY}{
+                    $cwnd \leftarrow ssthresh$\;
+                    $sock.cong\_state \leftarrow$ CONG\_AVOID\;
+                }
+            }
+        }
+        \Case{3个重复ACK}{
+            执行丢包响应 \tcp{算法4.9}
+            $cwnd \leftarrow ssthresh + 3 \times MSS$\;
+            $sock.cong\_state \leftarrow$ FAST\_RECOVERY\;
+        }
+        \Case{快速恢复中的重复ACK}{
+            $cwnd \leftarrow cwnd + MSS$ \tcp{窗口膨胀}
+        }
+        \Case{RTO超时}{
+            执行丢包响应 \tcp{算法4.9}
+            $sock.cong\_state \leftarrow$ SLOW\_START\;
+        }
+    }
+}
+\end{algorithm}
+
+\chapter{实验结果及分析}
+
+\section{连接管理的功能测试与结果分析}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1\textwidth]{figures/stage1_test_pass.png}
+  \caption{第一阶段通过测试（来源：截图）}
+  \label{fig:stage1_test_pass}
+\end{figure}
+
+如图\ref{fig:stage1_test_pass}所示，代码在平台通过了第一阶段的测试。
+
+\begin{figure}[!htbp]
+    \centering
+  \includegraphics[width=1\textwidth]{figures/stage1_local_test.png}
+  \caption{第一阶段本地测试结果（来源：截图）}
+  \label{fig:stage1_local_test}
+\end{figure}
+
+如上图\ref{fig:stage1_local_test}所示，在本地通过多次调试也通过了测试。
+
+\subsection{连接建立测试日志分析}
+
+使用\texttt{./test establish}命令进行连接建立测试，以下为客户端和服务端的trace日志：
+
+\textbf{客户端trace (client.event.trace)}:
+\begin{verbatim}
+1760264919869376 SEND seq:12345 ack:0 flag:S length:0
+1760264919912050 RECV seq:646 ack:12346 flag:SA length:0
+1760264919912174 SEND seq:12346 ack:647 flag:A length:0
+1760264919912243 RTTS SampleRTT:42.681 EstimatedRTT:42.681 
+                      DeviationRTT:21.340 TimeoutInterval:128.041
+\end{verbatim}
+
+\textbf{服务端trace (server.event.trace)}:
+\begin{verbatim}
+1760264910719004 RECV seq:100 ack:0 flag:S length:0
+1760264910719292 SEND seq:67890 ack:101 flag:SA length:0
+\end{verbatim}
+
+\textbf{日志分析}：
+\begin{itemize}
+    \item \textbf{第一次握手}：客户端发送SYN包(seq=12345)，服务端成功接收(seq=100)
+    \item \textbf{第二次握手}：服务端回复SYN+ACK包(seq=67890, ack=101 / seq=646, ack=12346)
+    \item \textbf{第三次握手}：客户端发送ACK包(seq=12346, ack=647)，连接建立成功
+    \item \textbf{RTT估计}：首次RTT采样为42.681ms，初始RTO设置为128.041ms
+\end{itemize}
+
+测试结果表明三次握手流程完整，序列号管理正确，RTT估计和RTO计算符合RFC 6298标准。
+
+\subsection{连接关闭测试日志分析}
+
+使用\texttt{./test close}命令进行同时关闭测试，以下为客户端的trace日志：
+
+\textbf{客户端trace (client.event.trace)}:
+\begin{verbatim}
+1760265249320581 SEND seq:12345 ack:0 flag:S length:0
+1760265249362127 RECV seq:646 ack:12346 flag:SA length:0
+1760265249362258 SEND seq:12346 ack:647 flag:A length:0
+1760265249362325 RTTS SampleRTT:41.650 EstimatedRTT:41.650 
+                      DeviationRTT:20.825 TimeoutInterval:124.950
+1760265250364086 SEND seq:12346 ack:647 flag:AF length:0
+1760265250417727 RECV seq:647 ack:12346 flag:AF length:0
+1760265250417839 SEND seq:12347 ack:648 flag:A length:0
+1760265250417875 RECV seq:648 ack:12347 flag:A length:0
+1760265250417902 RTTS SampleRTT:53.707 EstimatedRTT:43.157 
+                      DeviationRTT:18.633 TimeoutInterval:117.689
+\end{verbatim}
+
+\textbf{日志分析}：
+\begin{itemize}
+    \item \textbf{建立连接}：行1-4完成三次握手，RTT采样41.650ms，RTO初始化为124.950ms
+    \item \textbf{客户端发起关闭}：行5发送FIN+ACK包(seq=12346)，进入FIN\_WAIT\_1状态
+    \item \textbf{同时关闭场景}：行6收到服务端的FIN+ACK包(seq=647)，转入CLOSING状态
+    \item \textbf{完成关闭}：行7发送ACK确认(seq=12347, ack=648)，行8收到对方ACK，关闭完成
+    \item \textbf{RTT更新}：第二次RTT采样53.707ms，平滑后EstimatedRTT=43.157ms，RTO更新为117.689ms
+\end{itemize}
+
+测试结果表明同时关闭流程正确实现，双方都能正确处理FIN包并进入CLOSING状态，最终成功关闭连接。序列号和确认号管理正确，RTT估计持续更新。
+
+唯一的问题如下：
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1\textwidth]{figures/problem1.png}
+  \caption{问题1（来源：测试平台截图）}
+  \label{fig:problem1}
+\end{figure}
+
+从日志中可以看出，测试系统进行了连接建立的测试，但是结果解析显示连接建立部分得到了0分，这表明整个握手流程都没有成功执行。可能的技术原因包括：服务器端的监听套接字没有正确绑定到指定端口等。
+
+查阅技术文档得知，这一结果的出现正是UDP的性质导致，在第二阶段解决后这问题将迎来改善。
+
+
+\section{可靠传输的功能测试与结果分析}
+
+简单来说丢包率/延迟由测试脚本设置；文件规模50MB，限时90s；评分以"服务端连续正确接收的数据量"计算。
+
+具体来说，脚本需要对本项目实现的 RDT（含累计ACK、快速重传、RTO超时重传、OFO红黑树、通告窗下限保护与简化0窗探测）进行测试。
+
+下面展示平台与本地的测试成果：
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1\textwidth]{figures/rdt_test_results.png}
+  \caption{可靠传输的本地-平台测试结果（来源：截图）}
+  \label{fig:rdt_test_results}
+\end{figure}
+
+从图\ref{fig:rdt_test_results}来看，代码在多次测试后结果稳定在100分附近，证明项目实现的整体功能完整且正确。
+
+现在使用valgrind --tool=memcheck ./test rdt测试：
+
+\begin{figure}[!htbp]
+    \centering
+  \includegraphics[width=1\textwidth]{figures/valgrind_memcheck.png}
+  \caption{valgrind内存测试结果（来源：命令行截图）}
+  \label{fig:valgrind_memcheck}
+\end{figure}
+
+显然，仅有1块、15字节的definitely lost，小泄漏。最可疑来源是"未入重传队列的临时ACK报文缓冲"未free。
+
+对代码进行分析后，发现：
+
+高概率修复点（代码中立即发送但未入重传队列的ACK后要free）
+
+\begin{enumerate}
+    \item SYN\_SENT：第三次ACK（connect侧）发送后未加入重传，需free(ack\_packet)。
+    \item ESTABLISHED：数据面累计ACK（ack=rcv\_nxt）发送后未入重传，需free(ack\_packet)。
+    \item FIN相关ACK（确认对端FIN的ACK）若未入重传，发送后需free(ack\_packet)。
+\end{enumerate}
+
+之后进行相关修复，问题得到了修复。
+
+\subsection{可靠传输性能测试与分析}
+
+为评估可靠数据传输机制在实际网络环境下的性能表现，本项目设计并实施了基于50MB数据传输的性能测试实验。测试环境配置如下：
+
+\begin{itemize}
+    \item \textbf{传输数据量}：50 MB
+    \item \textbf{网络带宽}：100 Mbps
+    \item \textbf{网络延迟}：20 ms（基础RTT）
+    \item \textbf{延迟抖动}：±5 ms
+    \item \textbf{丢包率}：0.1\%
+\end{itemize}
+
+通过脚本对客户端和服务端的trace日志进行深度分析，提取了传输过程中的关键性能指标。表\ref{tab:rdt_performance}展示了核心统计数据。
+
+\begin{table}[h!]
+  \centering
+  \caption{可靠数据传输性能统计}
+  \label{tab:rdt_performance}
+  \begin{tabular}{p{6cm}p{7cm}}
+    \toprule
+    \textbf{指标} & \textbf{测量值} \\
+    \midrule
+    \multicolumn{2}{l}{\textit{传输统计}} \\
+    总发送数据包数 & 84,398 个 \\
+    总接收数据包数 & 168,130 个 \\
+    总发送字节数 & 54,391,373 bytes（51.87 MB） \\
+    成功投递字节数 & 51,660,183 bytes（49.27 MB） \\
+    \midrule
+    \multicolumn{2}{l}{\textit{性能指标}} \\
+    传输时长 & 50.760 秒 \\
+    吞吐量（含重传） & 8.57 Mbps \\
+    有效吞吐量（Goodput） & 8.14 Mbps \\
+    平均往返时延（RTT） & 76.77 ms \\
+    \midrule
+    \multicolumn{2}{l}{\textit{可靠性指标}} \\
+    重传次数 & 40,885 次 \\
+    重传率 & 48.44\% \\
+    传输开销 & 5.29\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection{序列号空间演化分析}
+
+图\ref{fig:rdt_seq_time}展示了传输过程中序列号随时间的演化轨迹。蓝色散点代表客户端的发送事件，绿色散点代表服务端的接收事件。从图中可以观察到：
+
+\begin{enumerate}
+    \item \textbf{序列号线性增长}：序列号基本呈线性增长趋势，表明数据传输持续稳定进行。
+    \item \textbf{发送-接收间隙}：蓝色点云与绿色点云之间存在时间差，反映了网络传播延迟和处理延迟。
+    \item \textbf{乱序与重传现象}：部分绿色点在时间轴上出现后置，表明存在乱序接收；同一序列号的多次发送（蓝色点重叠）体现了重传机制的作用。
+\end{enumerate}
+
+\begin{figure}[!htbp]
+    \centering
+  \includegraphics[width=1\textwidth]{figures/seq_time.png}
+  \caption{序列号随时间演化图（来源：analyze\_rdt.py生成）}
+  \label{fig:rdt_seq_time}
+\end{figure}
+
+\subsubsection{瞬时吞吐量波动分析}
+
+图\ref{fig:rdt_throughput_time}采用1秒滑动窗口计算瞬时吞吐量。从图中可以发现：
+
+\begin{enumerate}
+    \item \textbf{初期爬升阶段}（0-5秒）：吞吐量从0快速上升至8 Mbps左右，体现慢启动机制的作用。
+    \item \textbf{稳态波动阶段}（5-50秒）：吞吐量在6-10 Mbps之间波动，平均值8.57 Mbps（红色虚线标注）。
+    \item \textbf{波动原因分析}：
+    \begin{itemize}
+        \item 网络丢包（0.1\%）触发快速重传或超时重传，导致窗口收缩。
+        \item 延迟抖动（±5 ms）影响RTT估计，进而影响RTO和重传决策。
+    \end{itemize}
+\end{enumerate}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/throughput_time.png}
+  \caption{瞬时吞吐量随时间变化图（滑动窗口=1秒，来源：analyze\_rdt.py生成）}
+  \label{fig:rdt_throughput_time}
+\end{figure}
+
+\subsubsection{性能评估与瓶颈分析}
+
+\textbf{重传率分析} 测试结果显示重传率高达48.44\%，远高于理论丢包率（0.1\%）。深入分析trace日志后发现：
+
+\begin{itemize}
+    \item \textbf{超时重传主导}：大量重传由RTO超时触发，而非快速重传。
+    \item \textbf{RTT估计不足}：由于Karn算法限制，RTT采样仅覆盖传输时长的16.03\%（前8.138秒），后续42秒完全无采样。这导致RTO参数无法适应后期网络状态变化。
+    \item \textbf{窗口受限}：流量控制与拥塞控制窗口的保守策略在高延迟环境下限制了带宽利用率。
+\end{itemize}
+
+\textbf{带宽利用率分析} 理论带宽为100 Mbps，实际吞吐量8.57 Mbps，带宽利用率仅为8.57\%。主要原因包括：
+
+\begin{itemize}
+    \item \textbf{高重传开销}：48.44\%的重传率消耗了大量带宽资源。
+    \item \textbf{RTT-BDP不匹配}：平均RTT为76.77 ms，理论BDP = 100 Mbps × 76.77 ms ≈ 960 KB，需要较大的发送窗口才能充分利用带宽。
+    \item \textbf{传输开销}：5.29\%的额外开销（重传数据 - 有效数据）进一步降低了有效吞吐量。
+\end{itemize}
+
+
+
+\section{流量控制分析}
+
+为评估流量控制机制在实际传输过程中的表现，本项目对150MB数据传输的trace日志进行了窗口级分析。通过专门开发的脚本，对发送窗口（SWND）、接收窗口（RWND）的动态演化进行了量化统计与可视化分析。
+
+\subsection{基础性能概览}
+
+表\ref{tab:flow_control_performance}展示了流量控制相关的核心性能指标。
+
+\begin{table}[h!]
+  \centering
+  \caption{流量控制性能统计}
+  \label{tab:flow_control_performance}
+  \begin{tabular}{p{6cm}p{7cm}}
+    \toprule
+    \textbf{指标} & \textbf{测量值} \\
+    \midrule
+    \multicolumn{2}{l}{\textit{传输统计}} \\
+    传输数据包数 & 126,820 个 \\
+    接收数据包数 & 275,773 个 \\
+    发送总字节数 & 157,355,516 bytes（150.07 MB） \\
+    交付总字节数 & 111,688,284 bytes（106.51 MB） \\
+    \midrule
+    \multicolumn{2}{l}{\textit{性能指标}} \\
+    传输时长 & 62.892 秒 \\
+    吞吐量 & 20.02 Mbps \\
+    有效吞吐量（Goodput） & 14.21 Mbps \\
+    平均往返时延（RTT） & 113.26 ms \\
+    \bottomrule
+    \end{tabular}
+\end{table}
+
+从表中可见，在100 Mbps带宽、20 ms延迟、0.1\%丢包率的网络环境下，实际吞吐量达到20.02 Mbps，有效吞吐量14.21 Mbps。吞吐量与有效吞吐量的差距（5.81 Mbps，约29\%开销）主要来源于重传数据和协议开销。
+
+\subsection{窗口动态演化分析}
+
+\subsubsection{发送窗口（SWND）特征}
+
+发送窗口是流量控制机制的核心体现，其统计特征如下：
+
+\begin{itemize}
+    \item \textbf{采样点数}：276,381 个trace记录
+    \item \textbf{窗口范围}：最小0 bytes（完全阻塞），最大6,873,627 bytes（6.71 MB）
+    \item \textbf{平均窗口}：1,912,153 bytes（1.87 MB）
+    \item \textbf{零窗口事件}：95,397 次，占总采样的34.52\%
+\end{itemize}
+
+\textbf{关键观察}：
+
+\begin{enumerate}
+    \item \textbf{零窗口频繁}：34.52\%的采样点显示发送窗口为0，表明发送端经常因接收端窗口限制而阻塞。这反映了高强度数据传输场景下，接收端处理速度成为瓶颈。
+    \item \textbf{窗口波动剧烈}：从0 bytes到6.71 MB的极大跨度表明窗口状态高度动态，频繁在"完全阻塞"与"充分可用"之间切换。
+    \item \textbf{平均窗口偏低}：平均1.87 MB的发送窗口显著低于最大值6.71 MB，说明大部分时间窗口处于受限状态。
+\end{enumerate}
+
+\subsubsection{接收窗口（RWND）特征}
+
+接收窗口反映了接收端缓冲区的可用空间：
+
+\begin{itemize}
+    \item \textbf{采样点数}：227,015 个trace记录
+    \item \textbf{窗口范围}：最小2,846,250 bytes（2.78 MB），最大6,873,625 bytes（6.71 MB）
+    \item \textbf{平均窗口}：4,257,266 bytes（4.16 MB）
+\end{itemize}
+
+\textbf{关键观察}：
+
+\begin{enumerate}
+    \item \textbf{窗口下限高}：接收窗口最小值2.78 MB，从未降至零，说明接收端缓冲区管理良好，即使在高负载下仍保持一定余量。
+    \item \textbf{平均窗口充足}：平均4.16 MB的接收窗口占最大窗口的62\%，表明接收端大部分时间处于可接收状态。
+    \item \textbf{与SWND差异}：接收窗口平均值（4.16 MB）显著高于发送窗口（1.87 MB），差距主要由\texttt{bytes\_in\_flight}（已发送未确认数据）造成。
+\end{enumerate}
+
+\subsection{窗口演化可视化}
+
+图\ref{fig:flow_control_windows}展示了发送窗口（SWND）和接收窗口（RWND）在整个传输过程中的时间序列演化。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1.15\textwidth]{figures/flow_control_windows.png}
+  \caption{TCP流量控制窗口演化（蓝色：发送窗口，绿色：接收窗口）}
+  \label{fig:flow_control_windows}
+\end{figure}
+
+从图中可以观察到：
+
+\begin{enumerate}
+    \item \textbf{接收窗口相对稳定}：绿色曲线在4-6.7 MB区间内波动，下降幅度有限，说明接收端\texttt{tju\_recv}能够及时消费数据。
+    \item \textbf{发送窗口高频振荡}：蓝色曲线呈现剧烈的锯齿状波动，频繁触及零值。这是典型的"窗口耗尽-等待ACK-窗口恢复"循环，反映了发送速度与网络RTT的互动。
+    \item \textbf{零窗口周期}：图中多处可见SWND持续为0的平台期，对应发送端因窗口耗尽而暂停发送的阶段，持续时间与RTT（113.26 ms）和丢包重传直接相关。
+    \item \textbf{窗口恢复突变}：零窗口后，SWND往往快速跃升至较高值，这是ACK确认到达后释放大量\texttt{bytes\_in\_flight}的结果。
+\end{enumerate}
+
+\subsection{RTT演化与时延特性分析}
+
+为深入理解网络时延对流量控制的影响，本节对客户端的12,018个RTT样本进行了详细分析。表\ref{tab:rtt_statistics}汇总了RTT的统计特征。
+\begin{table}[h!]
+  \centering
+  \caption{RTT统计特征}
+  \label{tab:rtt_statistics}
+  \begin{tabular}{p{6cm}p{7cm}}
+    \toprule
+    \textbf{指标} & \textbf{测量值} \\
+    \midrule
+    RTT采样点数 & 12,018 个 \\
+    RTT采样时间跨度 & 58.557 秒 \\
+    采样覆盖率 & 93.11\% \\
+    平均RTT & 113.26 ms \\
+    最小RTT & 26.12 ms \\
+    最大RTT & 426.89 ms \\
+    RTT标准差 & 92.06 ms \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsubsection{RTT演化特性}
+\begin{figure}[!h]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/rtt_analysis.png}
+  \caption{RTT演化与RTO调整（上：RTT估计与偏差带，下：RTO演化）}
+  \label{fig:rtt_analysis}
+\end{figure}
+图\ref{fig:rtt_analysis}展示了RTT的时间演化过程，包括采样RTT（Sample RTT）、估计RTT（Estimated RTT）和重传超时时间（RTO）的动态变化。
+
+
+
+从图中可以观察到以下关键特征：
+
+\begin{enumerate}
+    \item \textbf{RTT初期快速收敛}：传输开始的前几秒，Estimated RTT（红色曲线）从初始值快速向Sample RTT（蓝色散点）收敛，体现了EWMA（指数加权移动平均）算法的快速响应特性。
+    
+    \item \textbf{RTT波动剧烈}：Sample RTT在26.12 ms至426.89 ms之间大幅波动，标准差高达92.06 ms。这种剧烈波动主要源于：
+    \begin{itemize}
+        \item 网络延迟抖动（±5 ms配置）
+        \item 丢包重传导致的排队延迟
+        \item 零窗口阻塞造成的ACK延迟
+    \end{itemize}
+    
+    \item \textbf{偏差带（Deviation Band）显著}：图中红色阴影区域（Estimated RTT ± Deviation RTT）覆盖范围广，说明RTT的不确定性高。根据RFC 6298，RTO = Estimated RTT + 4 × Deviation RTT，大偏差导致RTO值偏保守。
+    
+    \item \textbf{RTO跟随RTT调整}：下半部分绿色曲线（RTO）始终高于红色虚线（Estimated RTT），且随RTT增大而增大。RTO的平均值约为200-300 ms，在RTT峰值时刻可达600 ms以上，确保了重传机制的鲁棒性。
+    
+    \item \textbf{采样覆盖率高}：93.11\%的采样覆盖率表明，尽管Karn算法限制不对重传包采样，但传输过程中仍有大量首次发送的包成功确认，为RTT估计提供了充足的数据支撑。
+\end{enumerate}
+
+\subsubsection{RTT与RTO分布特征}
+
+图\ref{fig:rtt_distribution}展示了Sample RTT和RTO的概率分布直方图。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/rtt_distribution.png}
+  \caption{RTT与RTO分布直方图（左：Sample RTT，右：RTO）}
+  \label{fig:rtt_distribution}
+\end{figure}
+
+\textbf{Sample RTT分布}（左图）呈现明显的右偏分布：
+
+\begin{itemize}
+    \item \textbf{峰值集中}：大部分样本集中在40-80 ms区间，与网络基础延迟（20 ms）加排队延迟相符。
+    \item \textbf{长尾现象}：存在少量极端高值（>300 ms），对应零窗口阻塞或重传恢复阶段的ACK延迟。
+    \item \textbf{均值vs中值}：均值113.26 ms显著高于中值约60 ms（从分布中心判断），说明极端值对平均RTT有显著拉高作用。
+\end{itemize}
+
+\textbf{RTO分布}（右图）则相对集中：
+
+\begin{itemize}
+    \item \textbf{主峰明确}：RTO集中在100-150 ms区间，反映了算法在稳态下的保守性。
+    \item \textbf{尾部扩展}：少量RTO高达500-600 ms，对应RTT峰值时期的自适应调整。
+    \item \textbf{均值偏高}：RTO均值约250 ms（从直方图推断），远高于平均RTT（113.26 ms），符合"4倍偏差"安全边界的设计原则。
+\end{itemize}
+
+\subsubsection{RTT对流量控制的影响}
+
+RTT的高波动性对流量控制产生了以下关键影响：
+
+\begin{enumerate}
+    \item \textbf{窗口更新滞后}：平均RTT为113.26 ms意味着发送端需等待约113 ms才能收到ACK释放窗口。在高速发送场景下，这段时间足以耗尽发送窗口，触发零窗口阻塞。
+    
+    \item \textbf{零窗口恢复慢}：当接收端缓冲区恢复并发送窗口更新ACK时，该ACK同样需经历RTT才能到达发送端。在此期间，发送端持续处于阻塞状态，解释了34.52\%零窗口占比的部分原因。
+    
+    \item \textbf{BDP匹配困难}：理论BDP = 带宽 × RTT = 100 Mbps × 113.26 ms ≈ 1.41 MB。而发送窗口平均值1.87 MB虽略高于BDP，但在RTT波动时（最高426.89 ms，对应BDP约5.3 MB），窗口明显不足，无法充分利用带宽。
+    
+    \item \textbf{重传超时保守}：高偏差导致RTO偏大（平均约250 ms），虽降低了虚假超时的风险，但也延长了真实丢包的恢复时间，间接增加了窗口被占用的时长。
+\end{enumerate}
+
+\section{拥塞控制分析}
+
+为评估TCP CUBIC拥塞控制算法在实际网络环境下的性能表现，本项目对950 KB数据传输的trace日志进行了拥塞窗口（CWND）级别的深度分析。通过扩展脚本，对拥塞窗口、慢启动阈值（ssthresh）以及拥塞控制状态转换进行了量化统计与可视化分析。
+
+\subsection{测试环境与参数配置}
+
+本次测试在以下网络环境下进行：
+
+\begin{itemize}
+    \item \textbf{带宽（rate）}：10 Mbps
+    \item \textbf{基础延迟（delay）}：100 ms
+    \item \textbf{延迟抖动（delay\_distro）}：±20 ms
+    \item \textbf{丢包率（loss）}：2.0\%
+    \item \textbf{传输数据量}：950 KB（781个数据包）
+    \item \textbf{传输时长}：36.348秒
+\end{itemize}
+
+该环境模拟了典型的长距离、高延迟、有损网络场景，适合评估拥塞控制算法在恶劣条件下的表现。
+
+\subsection{基础性能概览}
+
+表\ref{tab:congestion_control_performance}汇总了拥塞控制相关的核心性能指标。
+
+\begin{table}[h!]
+  \centering
+  \caption{拥塞控制性能统计}
+  \label{tab:congestion_control_performance}
+  \begin{tabular}{p{6cm}p{7cm}}
+    \toprule
+    \textbf{指标} & \textbf{测量值} \\
+    \midrule
+    传输数据包数 & 781 包 \\
+    发送总字节数 & 977,849 bytes (0.93 MB) \\
+    有效交付字节数 & 950,000 bytes (0.91 MB) \\
+    传输时长 & 36.348 秒 \\
+    吞吐量（发送） & 0.22 Mbps \\
+    有效吞吐量（交付） & 0.21 Mbps \\
+    平均RTT & 209.08 ms \\
+    最小RTT & 44.10 ms \\
+    最大RTT & 330.76 ms \\
+    RTT标准差 & 27.82 ms \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{拥塞窗口（CWND）演化分析}
+
+\subsubsection{CWND统计特征}
+
+拥塞窗口的统计特征如下：
+
+\begin{itemize}
+    \item \textbf{采样点数}：570次CWND变化记录
+    \item \textbf{CWND范围}：最小1.34 KB（1 MSS），最大14.77 KB（10.7 MSS）
+    \item \textbf{CWND平均值}：5.89 KB（4.3 MSS）
+    \item \textbf{ssthresh范围}：最小2.69 KB（2 MSS），最大85.9 MB（初始值）
+    \item \textbf{ssthresh平均值}：157.09 KB（114 MSS）
+\end{itemize}
+
+从统计数据可以看出，CWND的变化范围较小（1-10.7 MSS），这主要是由于高丢包率（2\%）和频繁的超时重传导致窗口频繁收缩。
+
+\subsubsection{拥塞控制状态分布}
+
+图\ref{fig:congestion_window}展示了CWND随时间的演化过程，并按拥塞控制状态进行了着色标注。
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=1.15\textwidth]{figures/congestion_window.png}
+  \caption{TCP CUBIC拥塞窗口演化图（按状态着色，标注关键事件）}
+  \label{fig:congestion_window}
+\end{figure}
+
+表\ref{tab:congestion_control_states}统计了各拥塞控制状态的分布情况。
+
+\begin{table}[h!]
+  \centering
+  \caption{拥塞控制状态分布统计}
+  \label{tab:congestion_control_states}
+  \begin{tabular}{p{6cm}p{1.5cm}p{2.5cm}p{3cm}}
+    \toprule
+    \textbf{状态} & \textbf{次数} & \textbf{占比} & \textbf{颜色标识} \\
+    \midrule
+    慢启动（Slow Start） & 75 & 13.2\% & 绿色 \\
+    拥塞避免（Congestion Avoidance） & 334 & 58.6\% & 蓝色 \\
+    快速重传（Fast Retransmit） & 21 & 3.7\% & 橙色 \\
+    超时重传（Timeout） & 140 & 24.6\% & 红色 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+从状态分布可以观察到以下特征：
+
+\begin{enumerate}
+    \item \textbf{拥塞避免占主导}：58.6\%的时间处于拥塞避免状态，说明CUBIC算法在大部分时间内正常工作，窗口平滑增长。
+    
+    \item \textbf{慢启动比例合理}：13.2\%的慢启动状态出现在每次超时后的恢复阶段，体现了TCP的指数增长特性。从图\ref{fig:congestion_window}可以看到，每次超时后CWND从1 MSS快速增长到ssthresh（通常为2 MSS），然后进入拥塞避免。
+    
+    \item \textbf{超时重传频繁}：24.6\%的超时状态占比较高，这是导致吞吐量受限的主要原因。在2\%丢包率和200 ms高RTT环境下，RTO触发的概率显著增加。
+    
+    \item \textbf{快速重传较少}：仅3.7\%的快速重传，说明大部分丢包未能及时通过3个重复ACK检测到，而是等待RTO超时才触发重传。
+\end{enumerate}
+
+\subsubsection{CUBIC算法事件分析}
+
+表\ref{tab:cubic_events}统计了CUBIC算法的关键事件：
+
+\begin{table}[h!]
+  \centering
+  \caption{CUBIC算法事件统计}
+  \label{tab:cubic_events}
+  \begin{tabular}{p{5cm}p{3cm}p{5cm}}
+    \toprule
+    \textbf{事件类型} & \textbf{次数} & \textbf{说明} \\
+    \midrule
+    初始化（INIT） & 1 & 连接建立时初始化CUBIC状态 \\
+    重置（RESET） & 140 & 超时触发的epoch重置 \\
+    丢包（LOSS） & 21 & 快速重传触发的窗口减小 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{itemize}
+    \item \textbf{INIT事件}：1次初始化事件对应连接建立时的CUBIC状态机初始化，设置$\beta=0.7$、$C=0.4$、启用Fast Convergence和HyStart。
+    
+    \item \textbf{RESET事件}：140次重置对应140次超时重传，每次超时后CUBIC的epoch被重置，$W_{max}$被保存，$K$值重新计算，开始新的cubic曲线增长。
+    
+    \item \textbf{LOSS事件}：21次丢包事件触发乘性减小，CWND按$\beta=0.7$收缩，相比TCP Reno的$\beta=0.5$更激进，但恢复更快。
+\end{itemize}
+
+\subsection{拥塞控制与吞吐量的关系}
+
+\subsubsection{理论吞吐量估算}
+
+根据TCP Reno的经典吞吐量模型（Mathis公式）\cite{mathis1997macroscopic}：
+\begin{equation}
+\text{Throughput} \approx \frac{C \cdot \text{MSS}}{\text{RTT} \cdot \sqrt{p}}
+\label{eq:tcp_throughput}
+\end{equation}
+
+其中$C \approx 1.22$（常数），$p$为丢包率，MSS = 1373 bytes。
+
+代入本次测试参数：
+\begin{itemize}
+    \item MSS = 1373 bytes
+    \item RTT = 209.08 ms （平均值）
+    \item $p$ = 2.0\% = 0.02（丢包率）
+\end{itemize}
+
+计算理论吞吐量：
+\[
+\text{Throughput} = \frac{1.22 \times 1373 \text{ bytes}}{0.20908 \text{ s} \times \sqrt{0.02}} \approx \frac{1675}{0.0295} \approx 56,780 \text{ bytes/s} \approx 0.45 \text{ Mbps}
+\]
+
+\subsubsection{实际吞吐量与理论值对比}
+
+\begin{itemize}
+    \item \textbf{理论吞吐量}：0.45 Mbps（基于Mathis公式）
+    \item \textbf{实际吞吐量}：0.22 Mbps（测量值）
+    \item \textbf{带宽利用率}：0.22 / 10 = 2.2\%（相对于链路容量）
+    \item \textbf{理论达成率}：0.22 / 0.45 ≈ 48.9\%
+\end{itemize}
+
+实际吞吐量约为理论值的49\%，差距主要来自以下因素：
+
+\begin{enumerate}
+    \item \textbf{频繁超时}：24.6\%的时间处于超时状态，RTO期间（约400-600 ms）完全停止发送，严重浪费带宽。
+    
+    \item \textbf{CWND过小}：平均CWND仅4.3 MSS，远低于理论BDP（$\text{BDP} = 10 \text{ Mbps} \times 209 \text{ ms} \approx 261 \text{ KB} \approx 190 \text{ MSS}$），无法充分利用管道容量。
+    
+    \item \textbf{RTT波动}：RTT标准差27.82 ms，最大值达330.76 ms，导致RTO估计偏大，超时检测延迟。
+    
+    \item \textbf{零窗口阻塞}：3.71\%的零窗口事件叠加在拥塞控制之上，进一步限制发送速率。
+\end{enumerate}
+
+\subsection{CUBIC vs TCP Reno性能对比}
+
+虽然本实现采用了CUBIC算法，但在高丢包率（2\%）和频繁超时的场景下，CUBIC的优势未能充分发挥：
+
+\begin{itemize}
+    \item \textbf{CUBIC优势场景}：长距离、高带宽、低丢包（<0.1\%）网络，窗口可以增长到较大值（数百MSS），cubic函数的凹凸性能实现快速收敛。
+    
+    \item \textbf{本测试场景}：高丢包（2\%）+ 高RTT（209 ms）导致CWND始终在1-10 MSS之间振荡，无法进入CUBIC的"甜蜜区"（$W > W_{max}$时的凸增长阶段）。
+    
+    \item \textbf{$\beta$参数影响}：CUBIC的$\beta=0.7$相比Reno的$\beta=0.5$在丢包后保留更多窗口，理论上恢复更快。但在本场景中，超时（cwnd=1）而非快速重传（cwnd$\times$0.7）占主导，$\beta$优势未体现。
+\end{itemize}
+
+\chapter{总结}
+
+\section{第一阶段总结}
+
+在实现TCP协议的过程中遇到了不少棘手的问题。
+
+最开始超时重传机制设计得不够合理，RTO设得太小，结果同一个报文会被反复重传好多次，网络中充斥着重复的数据包。后来改进为定时等待加上指数退避的策略，每次超时后将等待时间翻倍，同时一旦收到ACK确认就立即清理对应的定时器，并且用这次的RTT样本来更新RTO参数，这样传输就稳定多了。
+
+另一个头疼的问题是重复和乱序的报文处理。早期实现时，只要收到看起来合理的报文就会触发状态转换，结果经常因为重复或者乱序的报文导致状态机跳到错误的状态。后来严格按照当前状态和报文标志位的组合来匹配处理逻辑，对于重复收到的SYN+ACK或ACK报文做幂等处理，确保不会重复建立连接或者污染accept队列。
+
+还有一个奇怪的分发问题，握手的后期阶段偶尔会出现报文被错误地分发到监听套接字而不是具体的连接套接字。调试后发现是查表顺序的问题，改为优先查找已建立连接的套接字表，其次才查找监听套接字表，这个问题就彻底消失了。
+
+通过解决这些问题，对TCP协议的理解更加深入了。特别是状态机、定时器和条件变量三者的协同工作机制，状态的推进完全依赖收到的报文来触发，可靠性则通过超时重传机制来保障，而阻塞式的接口函数则依靠条件变量来实现精准的线程唤醒。
+
+
+\section{第二阶段总结}
+
+本阶段聚焦"可靠数据传输（RDT）"的可用性与稳定性，围绕累计ACK、快速重传、RTO超时重传、OFO乱序缓存、checksum、通告窗口与零窗探测等核心机制进行设计与实现，并在仅使用测试脚本的约束下完成验证与收敛。过程与收获如下。过程中出现了问题与症结（从"评分波动→崩溃→稳定"的演进）
+
+首先是评分不稳定与0分问题，可能来自客户端未优雅关闭、服务端SIGTERM未正确落盘导致接收文件不完整；数据面ACK的SEQ取值错误导致对端忽略ACK，bytes\_in\_flight无法正确回落。
+
+其次是低分与停滞问题，接收端通告窗口"下限抖动"（free\_space>0但小于1 MSS仍通告0）导致对端长期等待；对端窗=0时无探测造成完全停滞。
+
+然后是红黑树版本引入的新问题，ofo\_delete\_fixup与x\_parent维护不健壮，哨兵TNULL初始化非线程安全，ofo\_transplant误改哨兵parent等，触发"free(): invalid pointer"与潜在树不平衡。
+
+最后是内存安全与泄漏，将加入重传队列的SYN/FIN/ACK等包过早free；另有极小规模泄漏（15B/1块），高概率来自"未入重传队列的临时ACK包"未释放。
+
+遗留问题与改进方向可以总结为：
+
+序号回绕：尚未统一引入wrap-safe序号比较与区间运算（极端32位回绕场景需增强）。
+
+窗口动态更新：peer\_adv\_window\_mss暂未在ACK路径实时解析更新（当前为粗粒度限速），可在不改变外部行为前提下完善。
+
+快速重传计时器去重：当前再次登记可能造成计时器共存（功能正确，资源可优化为替换式更新）。
+
+高级ACK策略：未实现SACK\cite{rfc2018}/延时ACK/捎带ACK；在本轮平台场景下不影响功能与稳定性，后续可作为性能增强项。
+
+
+\section{第三阶段总结}
+
+本阶段围绕"流量控制"机制展开，实现发送窗口（SWND）、接收窗口（RWND）的动态计算与同步，以及零窗口探测机制，确保发送端不会压垮接收端缓冲区。主要问题与收获如下。
+
+首先是窗口计算不准确问题，初期\texttt{bytes\_in\_flight}仅在ACK到达时更新，导致发送端误判窗口可用，触发接收端缓冲区溢出。改进为每次发送和ACK确认时同步更新\texttt{bytes\_in\_flight}，并严格检查$\texttt{bytes\_in\_flight} + \texttt{chunk\_size} \le \texttt{peer\_adv\_window}$条件。
+
+其次是零窗口死锁问题，当接收端通告窗口为0时，发送端完全阻塞，即使接收端后续恢复缓冲区也无法通知发送端。引入200 ms周期的零窗口探测机制，发送端主动发送1字节探测包，触发接收端回复最新窗口值，避免永久死锁。
+
+然后是窗口更新滞后问题，接收端\texttt{tju\_recv}消费数据后未及时通知发送端窗口恢复，导致零窗口持续时间过长。在\texttt{recv\_ofo\_bytes}和\texttt{received\_len}显著减小时（$\Delta > \text{MSS}$），立即发送窗口更新ACK，将恢复时延从RTT级降低到主动通知级。
+
+最后是trace系统集成问题，为支持后续性能分析，在关键路径埋点记录SWND、RWND变化。初期trace调用位置不当（在锁内高频记录）导致性能下降，优化为仅在窗口值变化时记录，并确保trace\_write线程安全。
+
+遗留问题与改进方向：
+
+接收端并行化：当前\texttt{tju\_recv}为串行阻塞式，可考虑异步或多线程消费，提高接收吞吐。
+
+延迟ACK与捎带ACK：未实现RFC建议的延迟ACK（200 ms内合并多个ACK）和数据包捎带ACK，存在一定的ACK冗余。
+
+窗口预测机制：发送端可结合RTT和历史窗口变化趋势，预测窗口恢复时机，减少零窗口探测次数。
+
+
+\section{第四阶段总结}
+
+本阶段实现"CUBIC拥塞控制"算法，包含慢启动、拥塞避免、快速重传与超时重传的窗口调整逻辑，并集成HyStart优化机制。主要挑战与解决方案如下。
+
+首先是慢启动逻辑缺失问题，初期版本仅实现了CUBIC的拥塞避免阶段，未区分$\texttt{cwnd} < \texttt{ssthresh}$的慢启动场景，导致窗口始终线性增长而非指数增长。修正为在ACK处理时判断：若$\texttt{cwnd} \le \texttt{ssthresh}$则每ACK增加1 MSS（慢启动），否则调用\texttt{cubic\_update}执行cubic函数增长（拥塞避免）。
+
+其次是ssthresh设置不合理问题，超时后\texttt{ssthresh}被设为$\texttt{cwnd}/2$可能降至1 MSS，导致$\texttt{cwnd} = \texttt{ssthresh} = 1$时无法进入慢启动。修正为$\texttt{ssthresh} = \max(\texttt{cwnd}/2, 2)$，确保超时恢复时至少有1个RTT的慢启动阶段。
+
+然后是CWND trace记录时机错误问题，初期在\texttt{tju\_send}发送数据包时记录CWND，但此时尚未收到ACK，窗口未变化，trace日志中CWND始终相同。修正为仅在\texttt{handle\_recv\_packet}收到ACK并更新窗口后记录，准确反映慢启动和拥塞避免的窗口演化。
+
+最后是快速重传触发率低问题，测试中仅3.7\%的丢包通过快速重传恢复，其余依赖超时（24.6\%）。分析发现CWND过小（平均4.3 MSS）导致无法发送足够后续包触发3个重复ACK。这是高丢包率（2\%）和高RTT（209 ms）网络条件下的固有限制，短期内通过降低重复ACK阈值或引入Limited Transmit可部分缓解。
+
+遗留问题与改进方向：
+
+CUBIC参数自适应：当前$\beta=0.7$、$C=0.4$为固定值，可根据RTT和丢包率动态调整以适应不同网络。
+
+SACK支持：未实现选择性确认\cite{rfc2018}，无法精确标识丢失段，快速重传效率受限。

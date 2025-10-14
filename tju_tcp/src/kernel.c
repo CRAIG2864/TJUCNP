@@ -1,7 +1,4 @@
 #include "kernel.h"
-#include "tju_tcp_helper.h"
-#include "tju_timer.h"
-
 /*
 模拟Linux内核收到一份TCP报文的处理函数
 */
@@ -9,18 +6,27 @@ void onTCPPocket(char* pkt){
     // 当我们收到TCP包时 包中 源IP 源端口 是发送方的 也就是我们眼里的 远程(remote) IP和端口
     uint16_t remote_port = get_src(pkt);
     uint16_t local_port = get_dst(pkt);
-    uint8_t flags = get_flags(pkt);
     // remote ip 和 local ip 是读IP 数据包得到的 仿真的话这里直接根据hostname判断
 
     char hostname[8];
     gethostname(hostname, 8);
     uint32_t remote_ip, local_ip;
     if(strcmp(hostname,"server")==0){ // 自己是服务端 远端就是客户端
-        local_ip = inet_network("172.17.0.3");
-        remote_ip = inet_network("172.17.0.2");
+        local_ip = inet_network(SERVER_IP);
+        remote_ip = inet_network(CLIENT_IP);
     }else if(strcmp(hostname,"client")==0){ // 自己是客户端 远端就是服务端 
-        local_ip = inet_network("172.17.0.2");
-        remote_ip = inet_network("172.17.0.3");
+        local_ip = inet_network(CLIENT_IP);
+        remote_ip = inet_network(SERVER_IP);
+    }else{
+        // 平台环境hostname不同，根据端口判断
+        // 如果目标端口是1234，说明包发给服务端
+        if (local_port == 1234) {
+            local_ip = inet_network(SERVER_IP);
+            remote_ip = inet_network(CLIENT_IP);
+        } else {
+            local_ip = inet_network(CLIENT_IP);
+            remote_ip = inet_network(SERVER_IP);
+        }
     }
 
     int hashval;
@@ -36,14 +42,7 @@ void onTCPPocket(char* pkt){
     // 没有的话再查找监听中的socket哈希表
     hashval = cal_hash(local_ip, local_port, 0, 0); //监听的socket只有本地监听ip和端口 没有远端
     if (listen_socks[hashval]!=NULL){
-        // 如果是SYN包，在这里处理（创建新连接）
-        if (flags & SYN_FLAG_MASK) {
-            handle_syn_in_listen(listen_socks[hashval], pkt, 
-                                remote_ip, remote_port);
-        } else {
-            // 其他包传给listen_sock处理
-            tju_handle_packet(listen_socks[hashval], pkt);
-        }
+        tju_handle_packet(listen_socks[hashval], pkt);
         return;
     }
 
@@ -51,8 +50,6 @@ void onTCPPocket(char* pkt){
     printf("找不到能够处理该TCP数据包的socket, 丢弃该数据包\n");
     return;
 }
-
-
 
 /*
 以用户填写的TCP报文为参数
@@ -74,14 +71,33 @@ void sendToLayer3(char* packet_buf, int packet_len){
     conn.sin_port        = htons(20218);
     int rst;
     if(strcmp(hostname,"server")==0){
-        conn.sin_addr.s_addr = inet_addr("172.17.0.2");
+        conn.sin_addr.s_addr = inet_addr(CLIENT_IP);
         rst = sendto(BACKEND_UDPSOCKET_ID, packet_buf, packet_len, 0, (struct sockaddr*)&conn, sizeof(conn));
     }else if(strcmp(hostname,"client")==0){       
-        conn.sin_addr.s_addr = inet_addr("172.17.0.3");
+        conn.sin_addr.s_addr = inet_addr(SERVER_IP);
         rst = sendto(BACKEND_UDPSOCKET_ID, packet_buf, packet_len, 0, (struct sockaddr*)&conn, sizeof(conn));
     }else{
-        printf("请不要改动hostname...\n");
-        exit(-1);
+        // 平台环境可能hostname不同，尝试根据端口判断
+        // 如果本地监听1234端口，说明是服务端，发往客户端
+        // 否则是客户端，发往服务端
+        static int is_determined = 0;
+        static int is_server = 0;
+        
+        if (!is_determined) {
+            // 简单判断：看是否有监听socket在1234端口
+            int hashval = cal_hash(inet_network(SERVER_IP), 1234, 0, 0);
+            if (listen_socks[hashval] != NULL) {
+                is_server = 1;
+            }
+            is_determined = 1;
+        }
+        
+        if (is_server) {
+            conn.sin_addr.s_addr = inet_addr(CLIENT_IP);
+        } else {
+            conn.sin_addr.s_addr = inet_addr(SERVER_IP);
+        }
+        rst = sendto(BACKEND_UDPSOCKET_ID, packet_buf, packet_len, 0, (struct sockaddr*)&conn, sizeof(conn));
     }
 }
 
@@ -135,12 +151,6 @@ void startSimulation(){
         listen_socks[index] = NULL;
         established_socks[index] = NULL;
     }
-    
-    // 初始化定时器系统
-    if (tju_timer_init() < 0) {
-        printf("ERROR: Failed to initialize timer system\n");
-        exit(-1);
-    }
 
     // 获取hostname 
     char hostname[8];
@@ -182,4 +192,11 @@ void startSimulation(){
 int cal_hash(uint32_t local_ip, uint16_t local_port, uint32_t remote_ip, uint16_t remote_port){
     // 实际上肯定不是这么算的
     return ((int)local_ip+(int)local_port+(int)remote_ip+(int)remote_port)%MAX_SOCK;
+}
+
+// 3. 添加 find_listen_socket 函数实现
+tju_tcp_t* find_listen_socket(tju_sock_addr local_addr) {
+    // 根据本地地址查找监听socket
+    int hashval = cal_hash(local_addr.ip, local_addr.port, 0, 0);
+    return listen_socks[hashval];
 }

@@ -1,0 +1,1010 @@
+\documentclass{beamer}
+\usepackage{amsfonts,amsmath,oldgerm}
+\usetheme{sintef}
+\usepackage{xeCJK}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{algorithm2e}
+\usetikzlibrary{shapes, arrows, positioning, patterns, decorations.pathmorphing, decorations.pathreplacing}
+
+\newcommand{\testcolor}[1]{\colorbox{#1}{\textcolor{#1}{test}}~\texttt{#1}}
+
+%set CJK font
+\setCJKmainfont{方正楷体简体.ttf}
+\setCJKsansfont{方正楷体简体.ttf}
+\setCJKmonofont{方正楷体简体.ttf}
+
+\usefonttheme[onlymath]{serif}
+
+\titlebackground*{assets/background}
+
+\newcommand{\hrefcol}[2]{\textcolor{cyan}{\href{#1}{#2}}}
+
+\title{基于UDP的用户态TCP协议栈实现}
+\subtitle{TJU\_TCP: 完整的可靠传输解决方案}
+\author{李智铭}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\section{项目概述}
+
+\begin{frame}{项目概述}
+    \framesubtitle{在不可靠UDP基础上构建可靠TCP}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \begin{block}{核心目标}
+                在用户态基于UDP实现完整的TCP协议栈，严格遵循RFC 793和RFC 8312标准
+            \end{block}
+            
+            \vspace{0.5em}
+            
+            \textbf{四大核心模块：}
+            \begin{itemize}
+                \item \textbf{连接管理}：三次握手、四次挥手
+                \item \textbf{可靠传输}：滑动窗口、OFO红黑树
+                \item \textbf{流量控制}：窗口通告、零窗探测
+                \item \textbf{拥塞控制}：RENO + CUBIC算法
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \textbf{关键成果：}
+            \begin{itemize}
+                \item 平台测试：三个子任务均100分通过
+                \item 可靠传输最优吞吐率：8.57 Mbps
+                \item 流量控制最优吞吐率：20.02 Mbps
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{技术亮点：}
+            \begin{itemize}
+                \item OFO红黑树：O(log n)复杂度
+                \item CUBIC拥塞控制：高带宽优化
+            \end{itemize}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{总体设计架构}
+    \framesubtitle{模块化设计，职责清晰}
+    
+    \begin{center}
+        \includegraphics[width=1\textwidth]{task_architecture.png}
+    \end{center}
+\end{frame}
+
+\section{核心设计与实现}
+
+\begin{frame}{连接管理：三次握手与四次挥手}
+    \framesubtitle{严格遵循RFC 793，支持多种关闭场景}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \centering
+            \textbf{三次握手时序}
+            
+            \vspace{0.3em}
+            
+            \includegraphics[width=0.75\textwidth]{three_way_handshake.png}
+            
+            \vspace{0.3em}
+            
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \centering
+            \textbf{四次挥手时序}
+            
+            \vspace{0.3em}
+            
+            \includegraphics[width=1\textwidth]{four_way_handshake.png}
+            
+            \vspace{0.3em}
+            
+            \small
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{连接管理：实现细节}
+    \framesubtitle{哈希表分发、序号管理、重传保护}
+    
+    \begin{columns}[T]
+        \begin{column}{0.55\textwidth}
+            \textbf{三次握手}
+            \begin{enumerate}
+                \item 客户端发送 SYN($seq=ISN_c$)
+                \item 服务端回复 SYN+ACK
+                \item 客户端确认 ACK，连接建立
+            \end{enumerate}
+            
+            \vspace{0.5em}
+            
+            \textbf{四次挥手}
+            \begin{enumerate}
+                \item 主动方发送 FIN
+                \item 被动方确认 ACK
+                \item 被动方发送 FIN
+                \item 主动方确认 ACK，连接关闭
+            \end{enumerate}
+            
+            \vspace{0.5em}
+        \end{column}
+        \begin{column}{0.45\textwidth}
+            \centering
+            \includegraphics[width=1\textwidth]{interface_collaboration.png}
+
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{连接管理：TCP状态转移图}
+    \framesubtitle{完整的TCP有限状态机}
+    
+    \begin{center}
+    \begin{tikzpicture}[
+        scale=0.7, transform shape,
+        node distance=1.5cm and 2cm,
+        state/.style={rectangle, rounded corners, draw=blue!60, fill=blue!5, very thick, minimum height=0.7cm, minimum width=1.8cm, font=\scriptsize},
+        arrow/.style={->, >=stealth, thick},
+        label/.style={font=\tiny, align=center}
+    ]
+    
+    % 定义状态节点
+    \node[state] (closed) {CLOSED};
+    \node[state, below=of closed] (listen) {LISTEN};
+    \node[state, right=of listen] (synrecv) {SYN\_RECV};
+    \node[state, right=of closed] (synsent) {SYN\_SENT};
+    \node[state, right=of synrecv] (estab) {ESTABLISHED};
+    
+    \node[state, below=of estab] (closewait) {CLOSE\_WAIT};
+    \node[state, left=of closewait] (lastack) {LAST\_ACK};
+    
+    \node[state, right=of estab] (finwait1) {FIN\_WAIT\_1};
+    \node[state, below=of finwait1] (finwait2) {FIN\_WAIT\_2};
+    \node[state, right=of finwait1] (closing) {CLOSING};
+    \node[state, below=of closing] (timewait) {TIME\_WAIT};
+    
+    % 连接建立
+    \draw[arrow, blue] (closed) -- node[label, right] {被动打开} (listen);
+    \draw[arrow, blue] (closed) -- node[label, above] {主动打开/SYN} (synsent);
+    \draw[arrow, blue] (listen) -- node[label, above] {收到SYN/SYN-ACK} (synrecv);
+    \draw[arrow, blue] (synrecv) -- node[label, above] {收到ACK} (estab);
+    \draw[arrow, blue] (synsent) -- node[label, above, pos=0.3] {收到SYN-ACK/ACK} (estab);
+    
+    % 连接关闭 - 主动关闭
+    \draw[arrow, red] (estab) -- node[label, right] {主动关闭/FIN} (finwait1);
+    \draw[arrow, red] (finwait1) -- node[label, right] {收到ACK} (finwait2);
+    \draw[arrow, red] (finwait2) -- node[label, above] {收到FIN/ACK} (timewait);
+    \draw[arrow, red] (timewait) to[bend right=30] node[label, right] {2MSL超时} (closed);
+    
+    % 连接关闭 - 被动关闭
+    \draw[arrow, red] (estab) -- node[label, right] {收到FIN/ACK} (closewait);
+    \draw[arrow, red] (closewait) -- node[label, above] {关闭/FIN} (lastack);
+    \draw[arrow, red] (lastack) to[bend left=30] node[label, left] {收到ACK} (closed);
+    
+    % 同时关闭
+    \draw[arrow, red, dashed] (finwait1) -- node[label, above] {收到FIN/ACK} (closing);
+    \draw[arrow, red, dashed] (closing) -- node[label, right] {收到ACK} (timewait);
+    
+    \end{tikzpicture}
+    \end{center}
+    
+    \vspace{-0.3em}
+    
+    \begin{columns}
+        \begin{column}{0.5\textwidth}
+            \small
+            \textcolor{blue}{蓝色箭头}：连接建立\\
+            \textcolor{red}{红色箭头}：连接关闭
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \small
+            虚线：同时关闭场景\\
+            支持11种TCP状态
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{可靠传输：整体架构}
+    \framesubtitle{滑动窗口 + OFO红黑树 + 动态RTO}
+    
+    \begin{columns}[T]
+        \begin{column}{0.4\textwidth}
+            \textbf{核心机制：}
+            \begin{itemize}
+                \item \textbf{滑动窗口}：流水线传输
+                \item \textbf{累积ACK}：按序确认
+                \item \textbf{OFO红黑树}：乱序缓存
+                \item \textbf{快速重传}：3次DupACK
+                \item \textbf{超时重传}：RTO保底
+                \item \textbf{RTT估计}：EWMA算法
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{性能指标：}
+            \begin{itemize}
+                \item 吞吐量：8.57 Mbps
+                \item RTT估计：42.68 ms
+                \item RTO计算：128.04 ms
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.6\textwidth}
+            \centering
+            \includegraphics[width=1.0\textwidth]{reliable_transmission_fsm.png}
+            
+            {\scriptsize 可靠传输FSM}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{可靠传输：滑动窗口机制}
+    \framesubtitle{发送端与接收端的协同}
+    
+    \begin{center}
+    \begin{tikzpicture}[scale=0.9, transform shape]
+        % 发送窗口
+        \node[font=\small] at (-2, 3.5) {\textbf{发送窗口}};
+        
+        % 发送方序号轴
+        \foreach \x in {0,...,9} {
+            \draw[thick] (\x*0.8, 2.5) rectangle (\x*0.8+0.8, 3);
+            \node at (\x*0.8+0.4, 2.75) {\tiny \x};
+        }
+        
+        % 发送窗口标记
+        \draw[blue, very thick] (2.4, 2.3) -- (2.4, 3.2);
+        \draw[blue, very thick] (5.6, 2.3) -- (5.6, 3.2);
+        \draw[blue, <->] (2.4, 2.2) -- node[below, font=\tiny] {发送窗口 (swnd)} (5.6, 2.2);
+        
+        % 已发送未确认
+        \fill[green!30] (2.4, 2.5) rectangle (4, 3);
+        \node[font=\tiny] at (3.2, 3.3) {已发送};
+        
+        % 可发送
+        \fill[yellow!30] (4, 2.5) rectangle (5.6, 3);
+        \node[font=\tiny] at (4.8, 3.3) {可发送};
+        
+        % 接收窗口
+        \node[font=\small] at (-2, 1) {\textbf{接收窗口}};
+        
+        % 接收方序号轴
+        \foreach \x in {0,...,9} {
+            \draw[thick] (\x*0.8, 0) rectangle (\x*0.8+0.8, 0.5);
+            \node at (\x*0.8+0.4, 0.25) {\tiny \x};
+        }
+        
+        % 接收窗口标记
+        \draw[red, very thick] (1.6, -0.2) -- (1.6, 0.7);
+        \draw[red, very thick] (5.6, -0.2) -- (5.6, 0.7);
+        \draw[red, <->] (1.6, -0.3) -- node[below, font=\tiny] {接收窗口 (rwnd)} (5.6, -0.3);
+        
+        % 已接收
+        \fill[green!30] (0, 0) rectangle (1.6, 0.5);
+        \node[font=\tiny] at (0.8, -0.6) {已接收};
+        
+        % 可接收
+        \fill[yellow!30] (1.6, 0) rectangle (5.6, 0.5);
+        \node[font=\tiny] at (3.6, -0.6) {可接收};
+    \end{tikzpicture}
+    \end{center}
+    
+    \vspace{-0.5em}
+    
+    \begin{columns}
+        \begin{column}{0.5\textwidth}
+            \small
+            \textbf{发送端约束：}
+            \[
+            bytes\_in\_flight + chunk \le swnd
+            \]
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \small
+            \textbf{接收端通告：}
+            \[
+            rwnd = \lfloor \frac{SIZE - used}{MSS} \rfloor
+            \]
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{可靠传输：OFO红黑树}
+    \framesubtitle{O(log n)复杂度的乱序缓存}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \textbf{设计动机}
+            \begin{itemize}
+                \item 传统链表：查找/插入 O(n)
+                \item 红黑树：查找/插入 O(log n)
+                \item 精确计数：recv\_ofo\_bytes
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{核心操作}
+            \begin{itemize}
+                \item \textbf{插入}：BST查找 + 旋转修复
+                \item \textbf{合并}：$A.end \ge B.seq \Rightarrow$ 合并
+                \item \textbf{排空}：$min.seq = rcv\_nxt \Rightarrow$ 投递
+            \end{itemize}
+            
+            \textbf{性能保证}
+            \[
+            \text{加速比} = \frac{n}{\log_2 n} \approx 15\times \text{ (n=100)}
+            \]
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \centering
+            \begin{tikzpicture}[scale=0.7, transform shape,
+                node/.style={circle, draw, minimum size=0.7cm, font=\tiny},
+                red/.style={fill=red!30},
+                black/.style={fill=black!20}
+            ]
+                % 根节点
+                \node[node, black] (n5) at (0, 0) {seq=5};
+                
+                % 第二层
+                \node[node, red] (n3) at (-1.5, -1.2) {seq=3};
+                \node[node, red] (n8) at (1.5, -1.2) {seq=8};
+                
+                % 第三层
+                \node[node, black] (n2) at (-2.5, -2.4) {seq=2};
+                \node[node, black] (n4) at (-0.5, -2.4) {seq=4};
+                \node[node, black] (n7) at (0.5, -2.4) {seq=7};
+                \node[node, black] (n10) at (2.5, -2.4) {seq=10};
+                
+                % 连线
+                \draw (n5) -- (n3);
+                \draw (n5) -- (n8);
+                \draw (n3) -- (n2);
+                \draw (n3) -- (n4);
+                \draw (n8) -- (n7);
+                \draw (n8) -- (n10);
+            \end{tikzpicture}
+            
+            \vspace{0.3em}
+            
+            {\scriptsize OFO红黑树结构示意}
+            
+            \vspace{0.5em}
+            
+            \textbf{关键不变量：}
+            \begin{itemize}
+                \item 根节点为黑色
+                \item 红节点的子节点为黑色
+                \item 任意路径黑高相同
+                \item 树高$h \le 2\log_2(n+1)$
+            \end{itemize}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{可靠传输：RTT估计与RTO计算}
+    \framesubtitle{遵循RFC 6298标准}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \textbf{EWMA算法}
+            \textbf{常量定义：}
+            \[
+            \alpha = \frac{1}{8}, \quad \beta = \frac{1}{4}, \quad K = 4
+            \]
+            \textbf{首次测量（初始化）：}
+            \[
+            \begin{aligned}
+            SRTT &\leftarrow R \text{     且    } RTTVAR \leftarrow R / 2  \\
+            RTO &\leftarrow SRTT + K \times RTTVAR
+            \end{aligned}
+            \]
+            \textbf{后续更新：}
+            \[
+            \begin{aligned}
+            RTTVAR &\leftarrow (1-\beta) RTTVAR + \beta |SRTT - R| \\
+            SRTT &\leftarrow (1-\alpha) SRTT + \alpha R \\
+            RTO &\leftarrow SRTT + K \times RTTVAR
+            \end{aligned}
+            \]
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \textbf{边界限制：}
+            \[
+            RTO \in [200ms, 10s]
+            \]
+            \textbf{指数退避（重传时）：}
+            \[
+            RTO_{new} \leftarrow \min(RTO \times 2^{retries-1}, 10s)
+            \]
+            \textbf{快速重传机制}
+            \[
+            dup\_ack\_count \ge 3 \Rightarrow \text{重传队首}
+            \]
+            \textbf{采样规则（Karn算法）：}
+            \begin{itemize}
+                \item 仅对首次发送的段采样
+                \item 忽略重传段的RTT测量
+                \item $R = t_{ack} - t_{send}$
+            \end{itemize}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{流量控制：整体架构}
+    \framesubtitle{端到端速率自适应匹配}
+    
+    \begin{columns}[T]
+        \begin{column}{0.45\textwidth}
+            \textbf{设计目标：}
+            \begin{itemize}
+                \item 防止发送端过载接收端
+                \item 动态适应处理能力
+            \end{itemize}
+
+            \textbf{核心机制：}
+            \begin{itemize}
+                \item \textbf{窗口通告}：接收端告知可用空间
+                \item \textbf{发送约束}：根据通告窗口限速
+                \item \textbf{零窗探测}：防止死锁
+            \end{itemize}
+
+            \textbf{性能指标：}
+            \begin{itemize}
+                \item 吞吐量：20.02 Mbps
+                \item 零窗口事件：56次
+                \item 窗口利用率：98.29\%
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.55\textwidth}
+            \centering
+            \includegraphics[width=\textwidth]{flow_control_architecture.png}
+            {\scriptsize 流量控制架构图}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{流量控制：接收窗口计算}
+    \framesubtitle{精确的缓冲区管理}
+    
+    \begin{columns}[T]
+        \begin{column}{0.7\textwidth}
+            \textbf{接收窗口计算公式：}
+            \[
+            \begin{aligned}
+            &free\_space = SIZE- received\_len - recv\_ofo\_bytes \\
+            &adv\_window = \lfloor free\_space / MSS \rfloor \\
+            &\text{若 } free\_space > 0 \text{ 且 } adv\_window = 0 \\
+            &\quad \Rightarrow adv\_window \leftarrow 1
+            \end{aligned}
+            \]
+
+            
+            \textbf{发送端约束：}
+            \[
+            bytes\_in\_flight + chunk \le peer\_adv\_window \times MSS
+            \]
+
+        \end{column}
+        \begin{column}{0.3\textwidth}
+            \centering
+            \begin{tikzpicture}[scale=0.8, transform shape]
+                % 缓冲区框
+                \draw[thick] (0, 0) rectangle (2, 4.5);
+                \node[above] at (1, 4.5) {\small 接收缓冲区 (SIZE)};
+                
+                % 按序缓冲区
+                \fill[green!30] (0, 0) rectangle (2, 1.5);
+                \node[align=center] at (1, 0.75) {\footnotesize 按序缓冲\\{\tiny (received\_len)}};
+                
+                % OFO缓存
+                \fill[orange!30] (0, 1.5) rectangle (2, 2.7);
+                \node[align=center] at (1, 2.1) {\footnotesize OFO缓存\\{\tiny (recv\_ofo\_bytes)}};
+                
+                % 可用空间
+                \fill[blue!10] (0, 2.7) rectangle (2, 4.5);
+                \node[align=center] at (1, 3.6) {\footnotesize 可用空间\\{\tiny (free\_space)}};
+                
+                % 标注
+                \draw[<->] (2.3, 0) -- node[right, font=\tiny] {used} (2.3, 2.7);
+                \draw[<->] (2.3, 2.7) -- node[right, font=\tiny] {free} (2.3, 4.5);
+            \end{tikzpicture}
+            
+            \vspace{0.5em}
+            
+            {\scriptsize 接收缓冲区结构}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{流量控制：零窗口探测}
+    \framesubtitle{避免死锁的关键机制}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \textbf{零窗口探测机制：}
+            \begin{itemize}
+                \item \textbf{触发条件}：$peer\_adv\_window = 0$
+                \item \textbf{序号}：$seq = snd.nxt - 1$
+                \item \textbf{间隔}：固定200 ms
+                \item \textbf{唤醒}：窗口恢复时广播
+            \end{itemize}
+
+            \textbf{死锁场景：}
+            \begin{enumerate}
+                \item 接收端窗口满，通告rwnd=0
+                \item 发送端停止发送
+                \item 应用读取数据，窗口恢复
+                \item \textcolor{red}{窗口更新ACK丢失！}
+                \item 双方死锁
+            \end{enumerate}
+
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \centering
+                        \begin{tikzpicture}[scale=0.65, transform shape,
+                >=stealth,
+                sender/.style={rectangle, draw, minimum width=2.2cm, minimum height=0.7cm, fill=blue!10, font=\tiny},
+                receiver/.style={rectangle, draw, minimum width=2.2cm, minimum height=0.7cm, fill=green!10, font=\tiny},
+                arrow/.style={->, thick}
+            ]
+                % 发送端和接收端
+                \node[sender] (s1) at (0, 6) {发送端};
+                \node[receiver] (r1) at (5, 6) {接收端};
+                
+                % 时间轴
+                \draw[very thick, gray] (0, 5.5) -- (0, -0.5);
+                \draw[very thick, gray] (5, 5.5) -- (5, -0.5);
+                
+                % 1. 正常数据传输
+                \draw[arrow, blue] (0, 5) -- node[above, font=\tiny] {DATA, seq=100} (5, 4.6);
+                \draw[arrow, green!70!black] (5, 4.4) -- node[above, font=\tiny] {ACK=101, rwnd=10} (0, 4);
+                \node[font=\tiny, left] at (-0.3, 4.5) {正常};
+                
+                % 2. 更多数据，窗口变小
+                \draw[arrow, blue] (0, 3.8) -- node[above, font=\tiny] {DATA, seq=101} (5, 3.4);
+                \draw[arrow, orange!80!red] (5, 3.2) -- node[above, font=\tiny] {ACK=102, rwnd=0} (0, 2.8);
+                \node[font=\tiny, left, red] at (-0.3, 3) {零窗口};
+                
+                % 3. 发送端阻塞
+                \draw[very thick, red, decorate, decoration={zigzag, segment length=2mm, amplitude=0.5mm}] 
+                    (0, 2.6) -- (0, 2.2);
+                \node[font=\tiny, left, red] at (-0.3, 2.4) {阻塞};
+                
+                % 4. 应用读取，窗口恢复
+                \node[font=\tiny, align=center, fill=yellow!20, draw, rounded corners] at (6.5, 2) {应用读取\\rwnd恢复};
+                \draw[->, dashed, thick] (6.5, 2) -- (5, 2);
+                
+                % 5. 窗口更新ACK丢失
+                \draw[arrow, red, dashed, very thick] (5, 2) -- node[above, font=\tiny] {ACK=102, rwnd=5} (2.5, 1.7);
+                \node[red, font=\Large] at (2.5, 1.7) {$\times$};
+                \node[font=\tiny, red] at (2.5, 1.4) {丢失};
+                
+                % 6. 继续阻塞
+                \draw[very thick, red, decorate, decoration={zigzag, segment length=2mm, amplitude=0.5mm}] 
+                    (0, 1.8) -- (0, 1.4);
+                    
+                % 7. 200ms后第一次探测
+                \draw[<->] (-0.8, 2.8) -- node[left, font=\tiny] {200ms} (-0.8, 1.2);
+                \draw[arrow, orange, very thick] (0, 1.2) -- node[above, font=\tiny] {PROBE, seq=100, len=1} (5, 0.9);
+                \node[font=\tiny, left, orange] at (-0.3, 1.2) {探测1};
+                
+                % 8. 探测响应仍为0
+                \draw[arrow, orange!80!red] (5, 0.7) -- node[above, font=\tiny] {ACK=102, rwnd=0} (0, 0.4);
+                
+                % 9. 继续阻塞
+                \draw[very thick, red, decorate, decoration={zigzag, segment length=2mm, amplitude=0.5mm}] 
+                    (0, 0.2) -- (0, -0.2);
+                
+                % 10. 应用再次读取
+                \node[font=\tiny, align=center, fill=yellow!20, draw, rounded corners] at (6.5, -0.2) {再次读取\\rwnd>0};
+                \draw[->, dashed, thick] (6.5, -0.2) -- (5, -0.2);
+                
+                % 11. 200ms后第二次探测成功
+                \draw[arrow, orange, very thick] (0, -0.4) -- node[above, font=\tiny] {PROBE, seq=100, len=1} (5, -0.7);
+                \node[font=\tiny, left, orange] at (-0.3, -0.4) {探测2};
+                
+                % 12. 窗口恢复
+                \draw[arrow, green!70!black, very thick] (5, -0.9) -- node[above, font=\tiny] {ACK=102, rwnd=8} (0, -1.2);
+                \node[font=\tiny, left, green!70!black] at (-0.3, -1.2) {恢复};
+                
+            \end{tikzpicture}
+            
+            {\scriptsize 零窗口探测时序}
+        \end{column}
+    \end{columns}
+\end{frame}
+\begin{frame}{拥塞控制：整体架构}
+    \framesubtitle{CUBIC + HyStart慢启动优化}
+    
+    \begin{columns}[T]
+        \begin{column}{0.4\textwidth}
+            \textbf{核心算法：}
+            \begin{itemize}
+                \item \textbf{TCP Reno}：基础算法
+                \item \textbf{CUBIC}：高带宽优化
+                \item \textbf{HyStart}：快速退出慢启动
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{四大状态：}
+            \begin{itemize}
+                \item \textbf{慢启动}：指数增长
+                \item \textbf{拥塞避免}：稳定探测
+                \item \textbf{快速恢复}：轻度丢包
+                \item \textbf{超时重传}：严重拥塞
+            \end{itemize}
+
+        \end{column}
+        \begin{column}{0.6\textwidth}
+            \centering
+            \includegraphics[width=\textwidth]{congestion_control_fsm.png}
+            
+            {\scriptsize 拥塞控制状态机}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{拥塞控制：CUBIC算法}
+    \framesubtitle{长距离、高带宽网络优化}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \textbf{核心公式}
+            \[
+            W_{cubic}(t) = C(t-K)^3 + W_{max}
+            \]
+            \[
+            K = \sqrt[3]{\frac{W_{max}(1-\beta)}{C}}
+            \]
+            
+            \vspace{0.5em}
+            
+            \textbf{TCP友好性保证}
+            \[
+            W_{tcp}(t) = W_{max}(1-\beta) + \frac{3\beta}{2-\beta} \cdot \frac{t}{RTT}
+            \]
+            \[
+            cwnd = \max(W_{cubic}, W_{tcp})
+            \]
+            
+            \vspace{0.5em}
+            
+            参数：$\beta=0.7$, $C=0.4$
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \textbf{状态机}
+            \begin{itemize}
+                \item \textbf{慢启动}：$cwnd < ssthresh$ \\
+                每ACK：$cwnd \leftarrow cwnd + MSS$
+                \item \textbf{拥塞避免}：$cwnd \ge ssthresh$ \\
+                按cubic函数增长
+                \item \textbf{快速恢复}：3个重复ACK \\
+                $cwnd \leftarrow cwnd \times 0.7$
+                \item \textbf{超时}：RTO超时 \\
+                $cwnd \leftarrow 1 MSS$，重回慢启动
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{HyStart优化}
+            \begin{itemize}
+                \item ACK Train检测：间隔 > 2ms
+                \item 延迟增长检测：RTT增长 > 12.5\%
+            \end{itemize}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\section{实验结果与分析}
+
+\begin{frame}{可靠传输性能测试：测试环境与结果}
+    \framesubtitle{50MB数据传输，平台测试100分通过}
+    
+    \begin{columns}[T]
+        \begin{column}{0.45\textwidth}
+            \textbf{测试环境：}
+            \begin{itemize}
+                \item \textbf{带宽}：100 Mbps
+                \item \textbf{延迟}：20 ms (基准)
+                \item \textbf{丢包率}：0.1\%
+                \item \textbf{数据量}：50 MB
+            \end{itemize}
+
+            \includegraphics[width=0.7\textwidth]{rdt_test_results.png}
+        \end{column}
+        \begin{column}{0.55\textwidth}
+            \textbf{实验结果统计：}
+            
+            \vspace{0.3em}
+            
+            {\normalsize
+            \begin{tabular}{|l|r|}
+                \hline
+                \textbf{指标} & \textbf{数值} \\
+                \hline
+                传输时长 & 50.76 秒 \\
+                \hline
+                吞吐量 & 8.57 Mbps \\
+                \hline
+                带宽利用率 & 8.57\% \\
+                \hline
+                平均RTT & 76.77 ms \\
+                \hline
+                最小RTT & 43.28 ms \\
+                \hline
+                最大RTT & 251.05 ms \\
+                \hline
+                RTT采样覆盖率 & 16\% \\
+                \hline
+                重传率 & 48.44\% \\
+                \hline
+                总发包数 & 34,941 个 \\
+                \hline
+                总收包数 & 34,792 个 \\
+                \hline
+            \end{tabular}
+            }
+
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{可靠传输性能测试：序列号演化}
+    \framesubtitle{数据传输进度与重传可视化}
+    
+    \begin{center}
+        \includegraphics[width=0.95\textwidth]{seq_time.png}
+    \end{center}
+\end{frame}
+
+\begin{frame}{可靠传输性能测试：吞吐量演化}
+    \framesubtitle{慢启动与稳态波动分析}
+    
+    \begin{center}
+        \includegraphics[width=0.95\textwidth]{throughput_time.png}
+    \end{center}
+
+\end{frame}
+\begin{frame}{流量控制性能测试：测试环境与结果}
+    \framesubtitle{150MB数据传输，零窗口探测机制验证}
+    
+    \begin{columns}[T]
+        \begin{column}{0.45\textwidth}
+            \textbf{测试环境：}
+            \begin{itemize}
+                \item \textbf{带宽}：100 Mbps
+                \item \textbf{延迟}：100 ms (基准)
+                \item \textbf{延迟抖动}：± 20 ms
+                \item \textbf{丢包率}：2\%
+                \item \textbf{数据量}：150 MB
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{测试重点：}
+            \begin{itemize}
+                \item 窗口通告机制
+                \item 零窗口探测
+                \item 接收缓冲区管理
+                \item RTT/RTO动态调整
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.55\textwidth}
+            \textbf{实验结果统计：}
+            
+            \vspace{0.3em}
+            
+            {\normalsize
+            \begin{tabular}{|l|r|}
+                \hline
+                \textbf{指标} & \textbf{数值} \\
+                \hline
+                传输时长 & 36.35 秒 \\
+                \hline
+                吞吐量 & 20.02 Mbps \\
+                \hline
+                有效吞吐量 & 0.21 Mbps \\
+                \hline
+                平均RTT & 209.08 ms \\
+                \hline
+                最小RTT & 44.10 ms \\
+                \hline
+                最大RTT & 330.76 ms \\
+                \hline
+                RTT标准差 & 27.82 ms \\
+                \hline
+                RTT采样点数 & 621 个 \\
+                \hline
+                零窗口事件 & 56 次 (3.71\%) \\
+                \hline
+                窗口利用率 & 98.29\% \\
+                \hline
+            \end{tabular}
+            }
+
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{流量控制性能测试：窗口演化}
+    \framesubtitle{SWND与RWND动态变化分析}
+    
+    \centering
+    \includegraphics[width=0.95\textwidth]{flow_control_windows.png}
+\end{frame}
+
+\begin{frame}{流量控制性能测试：RTT演化与RTO调整}
+    \framesubtitle{RFC 6298标准EWMA算法，动态适应网络延迟}
+    
+    \centering
+    \includegraphics[width=0.95\textwidth]{rtt_analysis.png}
+    
+    \vspace{0.3em}
+    
+    {\small 上图：RTT估计（SRTT，红线）与偏差带（RTTVAR，阴影），下图：RTO演化（绿线）}
+\end{frame}
+
+\begin{frame}{流量控制性能测试：RTT分布特性}
+    \framesubtitle{网络延迟的统计分析}
+    
+    \centering
+    \includegraphics[width=0.95\textwidth]{rtt_distribution.png}
+    
+    \vspace{0.3em}
+    
+    {\small RTT样本分布直方图（621个采样点）}
+\end{frame}
+
+\begin{frame}{流量控制性能测试：RTT与RTO分析总结}
+    \framesubtitle{RFC 6298标准实现与性能特征}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \textbf{RTT统计}（621个样本）
+            \begin{itemize}
+                \item 平均RTT：209.08 ms
+                \item 最小RTT：44.10 ms
+                \item 最大RTT：330.76 ms
+                \item RTT标准差：27.82 ms
+                \item 采样覆盖率：114.78\%
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{EWMA算法特征}
+            \begin{itemize}
+                \item EWMA平滑：快速收敛
+                \item RTO边界：[200ms, 10s]
+                \item 动态调整：跟随RTT波动
+                \item 偏差控制：K=4倍RTTVAR
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \textbf{分布特征}
+            \begin{itemize}
+                \item 主峰：200-220 ms（最高频）
+                \item 左偏：少量低延迟样本
+                \item 右尾：偶发高延迟事件
+                \item 整体：较集中，抖动可控
+            \end{itemize}
+            
+            \vspace{0.5em}
+            
+            \textbf{延迟分析}
+            \begin{itemize}
+                \item 基准延迟：100 ms
+                \item 抖动范围：± 20 ms
+                \item 实测平均：209.08 ms
+                \item 额外延迟：约109 ms
+                \item 可能原因：排队、重传
+            \end{itemize}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}{拥塞控制性能分析}
+    \framesubtitle{CUBIC算法在恶劣网络（10Mbps, 200ms RTT, 2\%丢包）下的表现}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \centering
+            \includegraphics[width=\textwidth]{congestion_window.png}
+            \vspace{-0.3em}
+            {\tiny 按状态着色：绿（慢启动）蓝（拥塞避免）橙（快速重传）红（超时）}
+            
+            \vspace{0.3em}
+            
+            \textbf{测试环境}：950 KB / 36.35秒
+            \begin{itemize}
+                \item 带宽：10 Mbps，延迟：100ms ± 20ms
+                \item 丢包率：2.0\%（恶劣环境）
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \textbf{CWND统计}
+            \begin{itemize}
+                \item 范围：1-10.7 MSS，平均：4.3 MSS
+                \item ssthresh平均：114 MSS
+            \end{itemize}
+            
+            \vspace{0.3em}
+            
+            \textbf{状态分布}
+            \begin{itemize}
+                \item 拥塞避免：58.6\%（主导）
+                \item 超时：24.6\%（高）
+                \item 慢启动：13.2\%，快速重传：3.7\%
+            \end{itemize}
+            
+            \vspace{0.3em}
+            
+            \textbf{吞吐量分析（Mathis公式）}
+            \[
+            \text{理论} = \frac{1.22 \cdot MSS}{RTT \cdot \sqrt{p}} \approx 0.45 \text{ Mbps}
+            \]
+            \[
+            \text{实际} = 0.22 \text{ Mbps} \approx 49\% \text{ 理论值}
+            \]
+            
+            \vspace{0.2em}
+            
+            {\small 差距原因：频繁超时、CWND过小、RTT波动}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\section{总结与展望}
+
+\begin{frame}{项目总结与改进方向}
+    \framesubtitle{完整实现TCP核心功能，性能稳定可靠}
+    
+    \begin{columns}[T]
+        \begin{column}{0.5\textwidth}
+            \textbf{主要成就}
+            \begin{itemize}
+                \item \textbf{完整实现}：四大核心模块功能完备
+                \item \textbf{创新设计}：OFO红黑树15倍加速
+                \item \textbf{稳定可靠}：平台测试100分通过
+            \end{itemize}
+            \textbf{关键数据}
+            \begin{itemize}
+                \item 可靠传输：8.57 Mbps（0.1\%丢包）
+                \item 流量控制：20.02 Mbps（150MB传输）
+                \item 拥塞控制：0.22 Mbps（2\%丢包，恶劣环境）
+            \end{itemize}
+        \end{column}
+        \begin{column}{0.5\textwidth}
+            \textbf{改进方向}
+            \begin{itemize}
+                \item \textbf{SACK支持}：选择性确认，精确丢包标识
+                \item \textbf{延迟ACK}：减少ACK冗余，提升效率
+                \item \textbf{RTT采样优化}：扩大覆盖率，降低重传
+                \item \textbf{窗口预测}：预测恢复时机，减少探测
+                \item \textbf{并行化}：接收端多线程，提升吞吐
+            \end{itemize}
+            \textbf{技术挑战克服}
+            \begin{itemize}
+                \item 零窗口死锁 $\rightarrow$ 探测机制
+                \item 慢启动缺失 $\rightarrow$ ssthresh判断
+                \item OFO树不平衡 $\rightarrow$ 红黑树修复
+            \end{itemize}
+        \end{column}
+    \end{columns}
+\end{frame}
+
+\begin{frame}
+    \centering
+    \Huge 感谢观看！
+    
+    \vspace{2em}
+    
+    \Large 2025年10月12日
+\end{frame}
+
+\end{document}
+

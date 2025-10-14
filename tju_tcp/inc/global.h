@@ -9,12 +9,16 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
-#include "global.h"
 #include <pthread.h>
 #include <sys/select.h>
 #include <arpa/inet.h>
+
+// CUBIC Congestion Control (optional module)
+#ifdef ENABLE_CUBIC
+#include "cubic.h"
+// 注意：g_enable_cubic 在 cubic.h 中声明
+#endif
 
 // 单位是byte
 #define SIZE32 4
@@ -31,6 +35,13 @@
 // 定义最大包长 防止IP层分片
 #define MAX_DLEN 1375 	// 最大包内数据长度
 #define MAX_LEN 1400 	// 最大包长度
+
+// IP地址配置 - 方便本地和线上环境切换
+//#define CLIENT_IP "172.17.0.5"    // 线上客户端IP
+//#define SERVER_IP "172.17.0.6"    // 线上服务端IP
+// 本地环境使用：
+#define CLIENT_IP "172.17.0.2"
+#define SERVER_IP "172.17.0.3"
 
 // TCP socket 状态定义
 #define CLOSED 0
@@ -50,13 +61,17 @@
 #define CONGESTION_AVOIDANCE 1
 #define FAST_RECOVERY 2
 
-// TCP 连接关闭参数
-#define MSL 60                    // Maximum Segment Lifetime (秒)
-#define TIME_WAIT_TIMEOUT (2*MSL) // TIME_WAIT状态超时时间（2MSL = 120秒）
-#define FIN_WAIT_TIMEOUT 60       // FIN_WAIT_2状态最大等待时间（秒）
-
 // TCP 接受窗口大小
-#define TCP_RECVWN_SIZE 32*MAX_DLEN // 比如最多放32个满载数据包
+#define TCP_RECVWN_SIZE (5000*MAX_DLEN)
+#define TCP_SEND_BUF_SIZE (5000*MAX_DLEN) // 发送缓冲区至少5000个MSS
+
+// 前向声明 - 解决循环依赖问题
+typedef struct tju_tcp tju_tcp_t;
+
+typedef struct {
+	uint32_t ip;
+	uint16_t port;
+} tju_sock_addr;
 
 // TCP 发送窗口
 // 注释的内容如果想用就可以用 不想用就删掉 仅仅提供思路和灵感
@@ -93,50 +108,70 @@ typedef struct {
   	receiver_window_t* wnd_recv;
 } window_t;
 
-// Accept队列结构 - 用于LISTEN socket维护已完成连接的队列
-#define ACCEPT_QUEUE_SIZE 32
-typedef struct {
-	void* conn_queue[ACCEPT_QUEUE_SIZE];  // 存储tju_tcp_t*指针
-	int queue_head;
-	int queue_tail;
-	int queue_size;
-	pthread_mutex_t queue_lock;
-	pthread_cond_t queue_cond;  // 队列非空时唤醒accept
-} accept_queue_t;
+// 前向声明
+typedef struct tju_tcp tju_tcp_t;
+typedef struct retransmission_timer retransmission_timer_t;
+// 前向声明 发送/乱序节点（在tju_tcp.c中定义）
+typedef struct send_seg send_seg_t;
+typedef struct ofo_node ofo_node_t;
 
-typedef struct {
-	uint32_t ip;
-	uint16_t port;
-} tju_sock_addr;
+// 连接队列结构体
+#define MAX_CONN_QUEUE 16
+typedef struct conn_queue {
+    tju_tcp_t* connections[MAX_CONN_QUEUE];  // 现在可以使用tju_tcp_t了
+    int front;
+    int rear;
+    int count;
+    pthread_mutex_t queue_lock;
+    pthread_cond_t queue_cond;
+} conn_queue_t;
 
+// ==================== 发送窗口数据结构 ====================
+typedef struct send_seg {
+    uint32_t seq;
+    uint32_t len;
+    int acked;
+    int retransmitted;
+    struct timeval send_time;
+    char* pkt;
+    uint16_t pkt_len;
+    struct send_seg* next;
+} send_seg_t;
 
 // TJU_TCP 结构体 保存TJU_TCP用到的各种数据
-typedef struct {
+struct tju_tcp {
 	int state; // TCP的状态
 
 	tju_sock_addr bind_addr; // 存放bind和listen时该socket绑定的IP和端口
 	tju_sock_addr established_local_addr; // 存放建立连接后 本机的 IP和端口
 	tju_sock_addr established_remote_addr; // 存放建立连接后 连接对方的 IP和端口
 
-	// ========== RFC 793 序列号管理变量 ==========
-	uint32_t ISS;        // Initial Send Sequence Number
-	uint32_t IRS;        // Initial Receive Sequence Number
-	uint32_t SND_UNA;    // Send Unacknowledged
-	uint32_t SND_NXT;    // Send Next
-	uint32_t RCV_NXT;    // Receive Next
-	// ===========================================
+	// 序列号管理
+	uint32_t client_seq;   // 客户端初始序列号
+	uint32_t server_seq;   // 服务端初始序列号
+	uint32_t client_nextseq; // 客户端下一个发送序列号
+	uint32_t server_nextseq; // 服务端下一个发送序列号
+	uint32_t rcv_nxt;      // 下一个期望接收序列号
 
-	// Accept队列 (仅LISTEN状态的socket使用)
-	accept_queue_t* accept_queue;
+	uint32_t last_acked;   // 上次累计ACK的ack_num
+	int dup_ack_count;     // 重复ACK计数
+	uint16_t adv_window_current; // 动态通告窗口（单位：MSS个数）
+	
+	// 延迟ACK机制
+	int delayed_ack_count;  // 已收到但未ACK的按序包数量
+	int need_send_ack;      // 是否需要发送ACK标志
 
-	// 对于SYN_RECV状态的连接，指向对应的LISTEN socket
-	void* parent_listen_sock;  // 实际类型是tju_tcp_t*
+	// 发送窗口与乱序缓存
+	send_seg_t* snd_head;        // 未确认段链表头
+	uint32_t bytes_in_flight;    // 已发送未确认字节数
+	ofo_node_t* ofo_root;        // 乱序链表/树根
+	uint32_t recv_ofo_bytes;     // 乱序缓存占用
+	uint16_t peer_adv_window_mss;// 对端通告窗口（单位MSS）
+	pthread_mutex_t ofo_lock;    // 乱序缓存操作锁（保护ofo_root和recv_ofo_bytes）
 
-	// 连接关闭控制
-	int fin_sent;              // 是否已发送FIN（0=未发送，1=已发送）
-	int fin_acked;             // FIN是否已被确认（0=未确认，1=已确认）
-	uint32_t FIN_SEQ;          // 发送的FIN序列号
-	struct timeval close_time; // 进入TIME_WAIT的时间
+	// 0窗口探测状态
+	int zero_window;
+	struct timeval last_probe_time;
 
 	pthread_mutex_t send_lock; // 发送数据锁
 	char* sending_buf; // 发送数据缓存区
@@ -147,9 +182,30 @@ typedef struct {
 	int received_len; // 接收数据缓存长度
 
 	pthread_cond_t wait_cond; // 可以被用来唤醒recv函数调用时等待的线程
+	pthread_cond_t send_cond; // 用于唤醒因零窗口阻塞的发送线程
 
 	window_t window; // 发送和接受窗口
 
-} tju_tcp_t;
+	conn_queue_t accept_queue; // 连接队列（用于listen socket）- 直接嵌入结构体
+
+	// 重传和超时机制
+	struct {
+		uint32_t rto;              // 重传超时时间(微秒)
+		uint32_t srtt;             // 平滑RTT
+		uint32_t rttvar;           // RTT方差
+		retransmission_timer_t* retransmission_queue; // 重传队列头
+		int retransmission_count;  // 重传队列长度
+		pthread_mutex_t queue_lock;  // 重传队列线程安全保护锁
+	} retransmission;
+
+	// ==================== 拥塞控制（CUBIC - 可选模块） ====================
+	#ifdef ENABLE_CUBIC
+	cubic_state_t cubic_state;     // CUBIC拥塞控制状态
+	uint32_t ssthresh;             // 慢启动阈值
+	uint32_t cwnd;                 // 拥塞窗口（MSS units）
+	uint32_t cwnd_cnt;             // 拥塞窗口增长计数器
+	#endif
+
+};
 
 #endif

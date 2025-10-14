@@ -1,0 +1,23 @@
+% !Mode:: "TeX:UTF-8"
+
+\cabstract{
+本文设计并实现了基于UDP的用户态TCP协议栈（TJU\_TCP），在不可靠的UDP传输基础上构建了完整的面向连接、可靠数据传输机制。该协议栈严格遵循RFC 793和RFC 8312标准，实现了连接管理、可靠传输、流量控制和拥塞控制四大核心功能模块。
+
+在连接管理方面，通过有限状态机实现了标准的三次握手建立连接和四次挥手优雅关闭，支持主动连接、被动接受、同时关闭等多种场景。在可靠传输方面，设计了基于滑动窗口的发送队列和采用红黑树数据结构的乱序接收缓存（OFO），实现了累积确认、快速重传和超时重传机制，并严格遵循RFC 6298进行RTT估计和RTO计算。在流量控制方面，通过接收窗口动态通告和零窗口探测机制，实现了发送速率与接收处理能力的自适应匹配。在拥塞控制方面，实现了CUBIC算法，集成了慢启动、拥塞避免、快速恢复和HyStart优化，支持通过编译开关灵活切换TCP Reno和CUBIC两种算法。
+
+实验结果表明，在100 Mbps带宽、20 ms延迟、0.1\%丢包率的网络环境下，可靠传输吞吐量达到8.57 Mbps，流量控制吞吐量达到20.02 Mbps。在高丢包率（2\%）和高延迟（200 ms）的恶劣网络条件下，CUBIC拥塞控制能够稳定运行并完成数据传输。通过trace日志分析和性能可视化，验证了各机制的正确性和有效性。本项目成功在用户态实现了功能完整、性能稳定的TCP协议栈，为理解传输层协议原理提供了实践平台。
+}
+
+\ckeywords{TCP协议，用户态协议栈，可靠数据传输，流量控制，拥塞控制，CUBIC算法，红黑树}
+
+\eabstract{
+This paper presents the design and implementation of TJU\_TCP, a user-space TCP protocol stack built upon unreliable UDP transmission. The protocol stack strictly adheres to RFC 793 and RFC 8312 standards, implementing four core functional modules: connection management, reliable data transmission, flow control, and congestion control.
+
+For connection management, a finite state machine implements the standard three-way handshake for connection establishment and four-way handshake for graceful termination, supporting active connection, passive acceptance, and simultaneous close scenarios. For reliable transmission, a sliding-window-based send queue and a red-black tree structured out-of-order receive buffer (OFO) are designed, implementing cumulative acknowledgment, fast retransmission, and timeout retransmission mechanisms, with RTT estimation and RTO calculation strictly following RFC 6298. For flow control, adaptive rate matching between send rate and receive processing capacity is achieved through dynamic receive window advertisement and zero window probe mechanisms. For congestion control, the CUBIC algorithm is implemented with slow start, congestion avoidance, fast recovery, and HyStart optimization, supporting flexible switching between TCP Reno and CUBIC algorithms via compilation switches.
+
+Experimental results demonstrate that under network conditions of 100 Mbps bandwidth, 20 ms latency, and 0.1\% packet loss, reliable transmission achieves 8.57 Mbps throughput, and flow control achieves 20.02 Mbps throughput. Under harsh network conditions with high packet loss rate (2\%) and high latency (200 ms), CUBIC congestion control operates stably and completes data transmission. The correctness and effectiveness of each mechanism are verified through trace log analysis and performance visualization. This project successfully implements a fully functional and stable TCP protocol stack in user space, providing a practical platform for understanding transport layer protocol principles.
+}
+
+\ekeywords{TCP Protocol, User-space Protocol Stack, Reliable Data Transmission, Flow Control, Congestion Control, CUBIC Algorithm, Red-Black Tree}
+
+\makeabstract
